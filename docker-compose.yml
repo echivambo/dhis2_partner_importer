@@ -1,34 +1,27 @@
 version: "3.8"
 
 services:
-  traefik:
-    image: traefik:v2.10
-    container_name: traefik
-    command:
-      - "--api.insecure=true"
-      - "--providers.docker=true"
-      - "--providers.docker.exposedbydefault=false"
-      - "--entrypoints.web.address=:80"
-    ports:
-      - "80:80"      # Traefik Web proxy
-      - "8080:8080"  # Traefik Dashboard (development view)
-    volumes:
-      - /var/run/docker.sock:/var/run/docker.sock:ro
-
   importer-app:
     build: .
     container_name: dhis2-importer
+    restart: unless-stopped
     env_file:
       - .env
     volumes:
-      - .:/app
+      - ./config:/app/config
     ports:
-      - "8005:8000" # Direct port mapping for FastAPI Web Server (using 8005 to avoid host conflicts)
+      - "8005:8000" # Direct port mapping for FastAPI Web Server
+    networks:
+      - default
+      - proxy
     labels:
       - "traefik.enable=true"
-      # Route Web Importer App to http://dhis2-importer.localhost
-      - "traefik.http.routers.importer.rule=Host(`dhis2-importer.localhost`)"
-      - "traefik.http.routers.importer.entrypoints=web"
+      - "traefik.docker.network=proxy"
+      - "traefik.http.routers.importer.rule=Host(`${DOMAIN}`)"
+      - "traefik.http.routers.importer.entrypoints=websecure"
+      - "traefik.http.routers.importer.tls.certresolver=letsencrypt"
       - "traefik.http.services.importer.loadbalancer.server.port=8000"
-    depends_on:
-      - traefik
+
+networks:
+  proxy:
+    external: true
