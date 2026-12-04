@@ -24,18 +24,24 @@ def create_data_value_set_payload(
         val = row.get('value')
         pe = row.get('period')
         
-        # Skip records without valid destination mapping UIDs
-        if pd.isna(dest_de) or pd.isna(dest_ou) or dest_de == '' or dest_ou == '':
+        # Skip records without valid destination mapping UIDs or valid values
+        if pd.isna(dest_de) or pd.isna(dest_ou) or str(dest_de).strip() == '' or str(dest_ou).strip() == '':
+            continue
+        val_str = str(val).strip() if not pd.isna(val) else ''
+        if not val_str or val_str.lower() in ('nan', 'none', 'null'):
+            continue
+        pe_str = str(pe).strip() if not pd.isna(pe) else ''
+        if len(pe_str) != 6 or not pe_str.isdigit():
             continue
             
         coc = row.get('dest_category_option_combo')
         aoc = row.get('dest_attribute_option_combo', default_aoc_uid)
         
         data_value = {
-            "dataElement": str(dest_de),
-            "period": str(pe),
-            "orgUnit": str(dest_ou),
-            "value": str(val)
+            "dataElement": str(dest_de).strip(),
+            "period": pe_str,
+            "orgUnit": str(dest_ou).strip(),
+            "value": val_str
         }
         
         if coc and not pd.isna(coc) and coc != '':
@@ -122,40 +128,61 @@ def import_to_dhis2(
 
     # 1. Run validations
     report = validate_transformed_data(transformed_df, partner_config)
+    summary = report.summary()
+
+    # Always block on critical configuration errors
+    if report.errors:
+        logger.error("Import blocked due to critical configuration errors: %s", report.errors)
+        return {
+            "status": "BLOCKED",
+            "message": "Import blocked due to configuration errors: " + "; ".join(report.errors),
+            "validation_report": summary
+        }
     
-    # Check if there are blocking issues
+    # Block if missing mappings and partial import was not explicitly allowed
     if not report.is_valid and not ignore_missing_mappings:
         logger.error("Import blocked due to validation failures.")
         return {
             "status": "BLOCKED",
-            "message": "Import blocked by validation rules. Review missing mappings.",
-            "validation_report": report.summary()
+            "message": "Import blocked by validation rules. Review missing mappings or enable partial import.",
+            "validation_report": summary
         }
 
-    # Count records that have valid mappings
+    # Generate payload (contains only validly mapped records)
     total_records = len(transformed_df)
-    valid_mappings_df = transformed_df[
-        transformed_df['dest_data_element'].notna() & (transformed_df['dest_data_element'] != '') &
-        transformed_df['dest_org_unit'].notna() & (transformed_df['dest_org_unit'] != '')
-    ]
-    records_to_import = len(valid_mappings_df)
-
-    # Generate payload
     payload = create_data_value_set_payload(transformed_df, dataset_uid, aoc_uid)
+    records_to_import = len(payload["dataValues"])
+    skipped_records = total_records - records_to_import
+
+    if records_to_import == 0:
+        logger.error("Import blocked: 0 mapped records available to transfer.")
+        return {
+            "status": "BLOCKED",
+            "message": "No mapped records available to transfer. Please map at least one Data Element and Organisation Unit.",
+            "validation_report": summary
+        }
 
     # 2. Dry Run Simulation Mode
     if dry_run:
-        logger.info("Executing DRY RUN for partner: %s", partner_name)
+        logger.info(
+            "Executing DRY RUN for partner: %s (mapped=%d/%d, skipped=%d)",
+            partner_name, records_to_import, total_records, skipped_records
+        )
         return {
             "status": "DRY_RUN_SUCCESS",
-            "message": "Dry run execution completed. Verify configuration.",
+            "message": (
+                f"Dry run completed. {records_to_import} of {total_records} records ready to transfer "
+                f"({summary['mapped_ou_count']}/{summary['total_ou_count']} Org Units mapped; "
+                f"{skipped_records} unmapped records will be skipped)."
+            ),
             "records_extracted": total_records,
             "records_transformed": records_to_import,
-            "validation_report": report.summary(),
+            "skipped_records": skipped_records,
+            "validation_report": summary,
             "payload_preview": {
                 "dataSet": payload["dataSet"],
-                "dataValuesCount": len(payload["dataValues"]),
-                "sampleValues": payload["dataValues"][:5] # returns a small sample
+                "dataValuesCount": records_to_import,
+                "sampleValues": payload["dataValues"][:5]
             },
             "will_mark_complete": mark_as_complete
         }
@@ -213,11 +240,17 @@ def import_to_dhis2(
         
         result = {
             "status": status,
-            "message": "Data successfully sent to destination server.",
+            "message": (
+                f"Transferred {len(payload['dataValues'])} of {total_records} records to destination server "
+                f"({summary['mapped_ou_count']}/{summary['total_ou_count']} Org Units mapped; "
+                f"{skipped_records} unmapped records skipped)."
+            ),
             "total_records": len(payload["dataValues"]),
+            "records_extracted": total_records,
+            "skipped_records": skipped_records,
             "import_count": import_count,
             "conflicts": conflicts,
-            "validation_report": report.summary()
+            "validation_report": summary
         }
         if completion_report:
             result["completion_report"] = completion_report

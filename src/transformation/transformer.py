@@ -69,6 +69,9 @@ def transform_partner_data(df: pd.DataFrame, partner_config: Dict[str, Any]) -> 
     transformed_df['source_category_option_combo'] = [res[1] for res in mapped_results]
     transformed_df['dest_category_option_combo'] = [res[2] for res in mapped_results]
     
+    transformed_df['source_org_unit'] = transformed_df['source_org_unit'].apply(
+        lambda x: str(x).strip() if pd.notna(x) else ""
+    )
     transformed_df['dest_org_unit'] = transformed_df['source_org_unit'].map(ou_mappings)
 
         

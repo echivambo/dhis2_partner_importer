@@ -9,7 +9,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="/static/style.css?v=2.6">
+    <link rel="stylesheet" href="/static/style.css?v=3.0">
     <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 24 24%22 fill=%22%23005a9c%22><path d=%22M12,2A10,10 0 0,0 2,12A10,10 0 0,0 12,22A10,10 0 0,0 22,12A10,10 0 0,0 12,2M12,4A8,8 0 0,1 20,12A8,8 0 0,1 12,20A8,8 0 0,1 4,12A8,8 0 0,1 12,4M11,6V11H6V13H11V18H13V13H18V11H13V6H11Z%22/></svg>">
 </head>
 
@@ -194,6 +194,12 @@
                                 <option value="">Select a report...</option>
                             </select>
                         </div>
+                        <div class="form-group flex-1 min-width-200">
+                            <label for="select-source">Source Credential</label>
+                            <select id="select-source" class="form-control">
+                                <option value="">Auto (Report default / Match URL)</option>
+                            </select>
+                        </div>
                         <div class="form-group min-width-120">
                             <label for="select-year">Year</label>
                             <select id="select-year" class="form-control">
@@ -296,6 +302,27 @@
                     <p>Replace or export translation rules using the global Excel mapping file.</p>
                 </div>
 
+                <div class="card margin-top-10" style="margin-bottom: 20px;">
+                    <div class="card-header border-bottom flex-row justify-between align-center">
+                        <h3>Active Mapping File Status (mappings.xlsx)</h3>
+                        <button type="button" id="btn-refresh-mapping-info" class="btn btn-secondary btn-sm">🔄 Refresh</button>
+                    </div>
+                    <div class="card-body flex-row-wrap gap-20">
+                        <div class="flex-1 min-width-200">
+                            <span style="color: #666; font-size: 0.85em;">Data Elements Mapped</span>
+                            <div id="lbl-mapping-de-count" class="font-bold" style="font-size: 1.4em; color: var(--dhis2-blue);">-</div>
+                        </div>
+                        <div class="flex-1 min-width-200">
+                            <span style="color: #666; font-size: 0.85em;">Organisation Units Mapped</span>
+                            <div id="lbl-mapping-ou-count" class="font-bold" style="font-size: 1.4em; color: var(--color-success);">-</div>
+                        </div>
+                        <div class="flex-1 min-width-200">
+                            <span style="color: #666; font-size: 0.85em;">Last Updated</span>
+                            <div id="lbl-mapping-last-updated" class="font-bold" style="font-size: 1.05em; color: #333;">-</div>
+                        </div>
+                    </div>
+                </div>
+
                 <div class="dashboard-grid">
                     <!-- Download Card -->
                     <div class="card flex-1">
@@ -325,8 +352,8 @@
                                     <path fill="currentColor" d="M19 13H13V19H11V13H5V11H11V5H13V11H19V13Z" />
                                 </svg>
                                 <p>Drag and drop the file here or <strong>click to browse</strong></p>
-                                <input type="file" id="file-mapping-upload" accept=".xlsx,.xls,.csv" class="hide-input">
                             </div>
+                            <input type="file" id="file-mapping-upload" accept=".xlsx,.xls,.csv" class="hide-input">
                             <div id="upload-file-info" class="margin-top-10 text-center font-bold text-success"></div>
                         </div>
                     </div>
@@ -474,14 +501,19 @@
                     <!-- Dynamic Source Servers Config -->
                     <div class="card margin-top-20">
                         <div class="card-header border-bottom flex-row justify-between align-center">
-                            <h3>Manage Source Servers</h3>
+                            <div>
+                                <h3>Manage Source Server Credentials</h3>
+                                <small style="color: #666;">You can add multiple credentials for the same server Base URL by assigning a unique Credential ID to each row.</small>
+                            </div>
                             <button type="button" class="btn btn-secondary btn-sm" id="btn-add-source-row">+ Add Source
-                                Server</button>
+                                Credential</button>
                         </div>
                         <div class="card-body no-padding scroll-x">
                             <table class="dhis2-table" id="table-settings-sources">
                                 <thead>
                                     <tr>
+                                        <th>Credential ID</th>
+                                        <th>Label (Optional)</th>
                                         <th>Base URL</th>
                                         <th>Username</th>
                                         <th>Password</th>
@@ -508,6 +540,7 @@
                                     <tr>
                                         <th>Report ID</th>
                                         <th>Report Name</th>
+                                        <th>Source Credential</th>
                                         <th>Pivot Table URL (must contain {period})</th>
                                         <th>Destination DataSet UID</th>
                                         <th style="width: 80px;">Action</th>
@@ -580,7 +613,7 @@
     <div class="modal-overlay hide" id="modal-confirm-import">
         <div class="modal-card">
             <h3 class="text-danger">⚠️ Confirm Live Import</h3>
-            <p>You are about to perform a permanent data write to the central DHIS2 server. Do you want to proceed?</p>
+            <p id="modal-confirm-import-msg">You are about to perform a permanent data write to the central DHIS2 server. Do you want to proceed?</p>
 
             <div class="modal-actions margin-top-20">
                 <button class="btn btn-secondary" id="btn-modal-cancel">Cancel</button>
@@ -645,7 +678,7 @@
     </div>
 
     <!-- Script loading -->
-    <script src="/static/app.js?v=2.7"></script>
+    <script src="/static/app.js?v=3.0"></script>
 </body>
 
 </html>

@@ -18,6 +18,8 @@ import logging
 import shutil
 import yaml
 import io
+import uuid
+from datetime import datetime
 import pandas as pd
 from typing import Optional, Dict, Any
 from urllib.parse import urlparse
@@ -104,6 +106,7 @@ class ExtractRequest(BaseModel):
     report_id: str
     year: str
     month: str
+    source_id: Optional[str] = None
 
 class ValidateRequest(BaseModel):
     partner_id: str
@@ -275,14 +278,17 @@ def list_partners():
             reports_data[name] = {
                 "name": r_config.get("name"),
                 "pivot_table_url": r_config.get("pivot_table_url"),
-                "data_set": r_config.get("data_set")
+                "data_set": r_config.get("data_set"),
+                "source_id": r_config.get("source_id", "")
             }
             
-        # Build sources map
+        # Build sources map (never expose passwords)
         sources_data = {}
-        for name, s_config in loader.get_sources().items():
-            sources_data[name] = {
-                "base_url": s_config.get("base_url")
+        for source_id, s_config in loader.get_sources().items():
+            sources_data[source_id] = {
+                "name": s_config.get("name", ""),
+                "base_url": s_config.get("base_url") or source_id,
+                "username": s_config.get("username", "")
             }
             
         return {
@@ -322,28 +328,41 @@ def run_health_checks():
         else:
             dest_status["error"] = "No destination URL configured."
 
-        # 2. Check connections to source servers
+        # 2. Check connections to source servers (supports multiple credentials per server)
         source_statuses = {}
-        for source_url, s_config in loader.get_sources().items():
-            source_statuses[source_url] = {"status": "Disconnected", "version": "N/A", "error": None}
-            base_url = s_config.get("base_url", "") or source_url
+        for source_id, s_config in loader.get_sources().items():
+            base_url = s_config.get("base_url", "") or source_id
+            username = s_config.get("username", "")
+            source_name = s_config.get("name", "")
+            source_statuses[source_id] = {
+                "status": "Disconnected",
+                "version": "N/A",
+                "error": None,
+                "base_url": base_url,
+                "username": username,
+                "name": source_name
+            }
             
             if base_url:
                 try:
                     src_client = DHIS2Client(
                         base_url=base_url,
-                        username=s_config.get("username"),
+                        username=username,
                         password=s_config.get("password"),
                         verify_ssl=os.getenv("VERIFY_SSL", "true").lower() in ("true", "1"),
                         timeout=5.0
                     )
                     res = src_client.get("api/system/info")
                     data = res.json()
-                    source_statuses[source_url] = {"status": "Connected", "version": data.get("version", "Unknown"), "error": None}
+                    source_statuses[source_id].update({
+                        "status": "Connected",
+                        "version": data.get("version", "Unknown"),
+                        "error": None
+                    })
                 except Exception as e:
-                    source_statuses[source_url]["error"] = str(e)
+                    source_statuses[source_id]["error"] = str(e)
             else:
-                source_statuses[source_url]["error"] = "No base URL configured."
+                source_statuses[source_id]["error"] = "No base URL configured."
                 
         return {
             "status": "success",
@@ -385,13 +404,30 @@ def extract_data(request: Request, payload: ExtractRequest, current_user: Dict[s
             
         base_url = f"{parsed_url.scheme}://{parsed_url.netloc}"
         
-        # Look up source credentials matching this base URL
-        norm_base = base_url.lower().rstrip("/")
+        # Resolve source credentials:
+        # 1) Explicit payload.source_id, 2) Report's configured source_id, 3) Fallback match by base_url
+        sources = loader.get_sources()
+        selected_source_id = (payload.source_id or "").strip() or (r_config.get("source_id") or "").strip()
         source_config = None
-        for s_url, s_conf in loader.get_sources().items():
-            if s_url.lower().rstrip("/") == norm_base:
-                source_config = s_conf
-                break
+        resolved_source_id = None
+
+        if selected_source_id:
+            if selected_source_id in sources:
+                source_config = sources[selected_source_id]
+                resolved_source_id = selected_source_id
+            else:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Configured source credential '{selected_source_id}' was not found in Settings."
+                )
+        else:
+            norm_base = base_url.lower().rstrip("/")
+            for s_key, s_conf in sources.items():
+                s_base = (s_conf.get("base_url") or s_key).lower().rstrip("/")
+                if s_base == norm_base:
+                    source_config = s_conf
+                    resolved_source_id = s_key
+                    break
                 
         if not source_config:
             raise HTTPException(
@@ -400,8 +436,9 @@ def extract_data(request: Request, payload: ExtractRequest, current_user: Dict[s
             )
             
         # Instantiate client using matched source server credentials
+        client_base_url = (source_config.get("base_url") or base_url).rstrip("/")
         client = DHIS2Client(
-            base_url=base_url,
+            base_url=client_base_url,
             username=source_config.get("username"),
             password=source_config.get("password"),
             verify_ssl=os.getenv("VERIFY_SSL", "true").lower() in ("true", "1")
@@ -420,7 +457,8 @@ def extract_data(request: Request, payload: ExtractRequest, current_user: Dict[s
             "validation_report": None,
             "period": period,
             "partner_config": partner_config,
-            "report_id": report_id
+            "report_id": report_id,
+            "source_id": resolved_source_id
         }
         
         unique_de = raw_df['data_element'].nunique() if not raw_df.empty else 0
@@ -429,7 +467,7 @@ def extract_data(request: Request, payload: ExtractRequest, current_user: Dict[s
         log_action(
             current_user["username"],
             "Extract Data",
-            f"Extracted partner={partner_id}, report={report_id}, period={period} (Count={len(raw_df)})",
+            f"Extracted partner={partner_id}, report={report_id}, source={resolved_source_id}, period={period} (Count={len(raw_df)})",
             request.client.host
         )
         
@@ -437,8 +475,12 @@ def extract_data(request: Request, payload: ExtractRequest, current_user: Dict[s
             "status": "success",
             "records_extracted": len(raw_df),
             "unique_org_units": unique_ou,
-            "unique_data_elements": unique_de
+            "unique_data_elements": unique_de,
+            "source_id": resolved_source_id,
+            "source_username": source_config.get("username", "")
         }
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error("Extraction failed: %s", e)
         raise HTTPException(status_code=500, detail=f"Extraction failed: {str(e)}")
@@ -459,7 +501,10 @@ def validate_data(request: Request, payload: ValidateRequest, current_user: Dict
         report_config = loader.get_reports().get(report_id, {})
         data_set_uid = report_config.get("data_set", "")
         
-        partner_config = state["partner_config"].copy()
+        # Always reload fresh partner config and mappings.xlsx from disk
+        partner_config = loader.get_partner_config(partner_id)
+        state["partner_config"] = partner_config
+        partner_config = partner_config.copy()
         if "destination" not in partner_config:
             partner_config["destination"] = {}
         partner_config["destination"]["attribute_option_combo"] = partner_config.get("attribute_option_combo", "")
@@ -475,7 +520,7 @@ def validate_data(request: Request, payload: ValidateRequest, current_user: Dict
         
         summary = report.summary()
         
-        # Generate missing template file automatically in the background if validation failed
+        # Generate missing template file automatically in the background if validation found unmapped UIDs
         has_missing = len(report.missing_data_elements) > 0 or len(report.missing_organisation_units) > 0
         if has_missing:
             generate_template_with_missing_keys(partner_id, state)
@@ -493,15 +538,28 @@ def validate_data(request: Request, payload: ValidateRequest, current_user: Dict
         log_action(
             current_user["username"],
             "Validate Mappings",
-            f"Validated partner={partner_id} (IsValid={summary['is_valid']}, MissingDE={summary['missing_de_count']}, MissingOU={summary['missing_ou_count']})",
+            (
+                f"Validated partner={partner_id} (IsValid={summary['is_valid']}, "
+                f"MappedRecords={summary['mapped_records_count']}/{summary['total_records']}, "
+                f"MappedOU={summary['mapped_ou_count']}/{summary['total_ou_count']}, "
+                f"MissingDE={summary['missing_de_count']}, MissingOU={summary['missing_ou_count']})"
+            ),
             request.client.host
         )
             
         return {
             "status": "success",
             "is_valid": summary["is_valid"],
+            "can_partial_import": summary["can_partial_import"],
+            "total_records": summary["total_records"],
+            "mapped_records_count": summary["mapped_records_count"],
+            "unmapped_records_count": summary["unmapped_records_count"],
+            "total_de_count": summary["total_de_count"],
+            "mapped_de_count": summary["mapped_de_count"],
             "missing_de_count": summary["missing_de_count"],
             "missing_de_list": summary["missing_de_list"],
+            "total_ou_count": summary["total_ou_count"],
+            "mapped_ou_count": summary["mapped_ou_count"],
             "missing_ou_count": summary["missing_ou_count"],
             "missing_ou_list": summary["missing_ou_list"],
             "invalid_periods_count": summary["invalid_periods_count"],
@@ -511,6 +569,8 @@ def validate_data(request: Request, payload: ValidateRequest, current_user: Dict
             "preview": preview_data,
             "has_missing_mappings": has_missing
         }
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error("Validation failed: %s", e)
         raise HTTPException(status_code=500, detail=f"Validation failed: {str(e)}")
@@ -555,11 +615,14 @@ def dry_run_import(request: Request, payload: DryRunRequest, current_user: Dict[
             dry_run=True,
             ignore_missing_mappings=ignore_missing
         )
+
+        if res.get("status") == "BLOCKED":
+            raise HTTPException(status_code=400, detail=res.get("message", "Dry run blocked by validation rules."))
         
         log_action(
             current_user["username"],
             "Simulate Import",
-            f"Dry run simulated partner={partner_id}, report={report_id} (Status={res.get('status')})",
+            f"Dry run simulated partner={partner_id}, report={report_id} (Status={res.get('status')}, Mapped={res.get('records_transformed')}/{res.get('records_extracted')})",
             request.client.host
         )
         
@@ -568,10 +631,14 @@ def dry_run_import(request: Request, payload: DryRunRequest, current_user: Dict[
             "import_status": res.get("status"),
             "records_extracted": res.get("records_extracted"),
             "records_transformed": res.get("records_transformed"),
+            "skipped_records": res.get("skipped_records", 0),
             "total_records": res.get("payload_preview", {}).get("dataValuesCount", 0),
             "will_mark_complete": res.get("will_mark_complete"),
+            "validation_report": res.get("validation_report", {}),
             "message": res.get("message", "")
         }
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error("Dry run failed: %s", e)
         raise HTTPException(status_code=500, detail=f"Dry Run failed: {str(e)}")
@@ -617,12 +684,21 @@ def live_import(request: Request, payload: ImportRequest, current_user: Dict[str
             ignore_missing_mappings=ignore_missing,
             mark_as_complete=mark_complete
         )
+
+        if res.get("status") == "BLOCKED":
+            raise HTTPException(status_code=400, detail=res.get("message", "Import blocked by validation rules."))
+        if res.get("status") == "ERROR":
+            raise HTTPException(status_code=500, detail=res.get("message", "Import failed with an error."))
         
         counts = res.get("import_count", {})
         log_action(
             current_user["username"],
             "Live Import",
-            f"Imported partner={partner_id}, report={report_id} (Status={res.get('status')}, Imported={counts.get('imported', 0)}, Updated={counts.get('updated', 0)}, Ignored={counts.get('ignored', 0)})",
+            (
+                f"Imported partner={partner_id}, report={report_id} "
+                f"(Status={res.get('status')}, Submitted={res.get('total_records', 0)}/{res.get('records_extracted', 0)}, "
+                f"Imported={counts.get('imported', 0)}, Updated={counts.get('updated', 0)}, Ignored={counts.get('ignored', 0)})"
+            ),
             request.client.host
         )
         
@@ -631,10 +707,15 @@ def live_import(request: Request, payload: ImportRequest, current_user: Dict[str
             "import_status": res.get("status"),
             "message": res.get("message"),
             "total_records": res.get("total_records", 0),
+            "records_extracted": res.get("records_extracted", 0),
+            "skipped_records": res.get("skipped_records", 0),
             "import_count": res.get("import_count", {}),
             "completion_report": res.get("completion_report", {}),
-            "conflicts": res.get("conflicts", [])
+            "conflicts": res.get("conflicts", []),
+            "validation_report": res.get("validation_report", {})
         }
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error("Import failed: %s", e)
         raise HTTPException(status_code=500, detail=f"Import failed: {str(e)}")
@@ -698,40 +779,141 @@ def update_settings(request: Request, settings: SettingsUpdate, current_user: Di
 
 # --- MAPPINGS MANAGEMENT ENDPOINTS ---
 
-@app.post("/api/mapping/upload")
-async def upload_mapping_file(request: Request, file: UploadFile = File(...), current_user: Dict[str, Any] = Depends(get_current_user)):
-    """Handles Excel mapping upload. Saves file as mappings.xlsx globally."""
+@app.get("/api/mapping/info")
+def get_mapping_info(current_user: Dict[str, Any] = Depends(get_current_user)):
+    """Returns metadata and loaded mapping counts for the active global mappings.xlsx file."""
     try:
         loader = get_config_loader()
         target_path = os.path.join(loader.mappings_dir, "mappings.xlsx")
+        if not os.path.exists(target_path):
+            return {
+                "status": "success",
+                "exists": False,
+                "data_elements_count": 0,
+                "organisation_units_count": 0,
+                "last_modified": None,
+                "file_size_bytes": 0
+            }
+
+        mappings = loader._load_excel_mappings(target_path)
+        stat = os.stat(target_path)
+        last_mod = datetime.fromtimestamp(stat.st_mtime).isoformat(timespec="seconds")
+
+        return {
+            "status": "success",
+            "exists": True,
+            "data_elements_count": len(mappings.get("data_elements", {})),
+            "organisation_units_count": len(mappings.get("organisation_units", {})),
+            "last_modified": last_mod,
+            "file_size_bytes": stat.st_size
+        }
+    except Exception as e:
+        logger.error("Failed to read mapping info: %s", e)
+        raise HTTPException(status_code=500, detail=f"Failed to read mapping file info: {str(e)}")
+
+@app.post("/api/mapping/upload")
+async def upload_mapping_file(request: Request, file: UploadFile = File(...), current_user: Dict[str, Any] = Depends(get_current_user)):
+    """Handles Excel/CSV mapping upload, validates content, atomically replaces mappings.xlsx, and refreshes active state."""
+    tmp_raw_path = None
+    tmp_xlsx_path = None
+    try:
+        loader = get_config_loader()
+        os.makedirs(loader.mappings_dir, exist_ok=True)
+        target_path = os.path.join(loader.mappings_dir, "mappings.xlsx")
+
+        contents = await file.read()
+        if not contents:
+            raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+
+        filename = (file.filename or "mappings.xlsx").strip()
+        ext = os.path.splitext(filename)[1].lower()
+        token = uuid.uuid4().hex[:8]
+        tmp_xlsx_path = os.path.join(loader.mappings_dir, f".mappings_upload_{token}.xlsx")
+
+        if ext == ".csv":
+            tmp_raw_path = os.path.join(loader.mappings_dir, f".mappings_upload_{token}.csv")
+            with open(tmp_raw_path, "wb") as f:
+                f.write(contents)
+            parsed = loader._load_csv_mappings(tmp_raw_path)
+            de_rows = [{"Source UID": k, "Destination UID": v, "Name": ""} for k, v in parsed["data_elements"].items()]
+            ou_rows = [{"Source UID": k, "Destination UID": v, "Name": "", "Province": "", "Country": ""} for k, v in parsed["organisation_units"].items()]
+            with pd.ExcelWriter(tmp_xlsx_path, engine="openpyxl") as writer:
+                pd.DataFrame(de_rows, columns=["Source UID", "Destination UID", "Name"]).to_excel(writer, sheet_name="data_elements", index=False)
+                pd.DataFrame(ou_rows, columns=["Source UID", "Destination UID", "Name", "Province", "Country"]).to_excel(writer, sheet_name="organisation_units", index=False)
+        elif ext in (".xlsx", ".xls", ""):
+            with open(tmp_xlsx_path, "wb") as f:
+                f.write(contents)
+            try:
+                parsed = loader._load_excel_mappings(tmp_xlsx_path)
+            except Exception as parse_err:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Invalid Excel mapping file '{filename}': {str(parse_err)}"
+                )
+        else:
+            raise HTTPException(status_code=400, detail=f"Unsupported file format '{ext}'. Please upload an .xlsx, .xls, or .csv file.")
+
+        # Atomically replace mappings.xlsx
+        try:
+            os.replace(tmp_xlsx_path, target_path)
+            tmp_xlsx_path = None
+        except PermissionError:
+            raise HTTPException(
+                status_code=409,
+                detail="Cannot update mappings.xlsx because it is open in another program (e.g. Excel). Please close the file and try uploading again."
+            )
+
+        de_count = len(parsed.get("data_elements", {}))
+        ou_count = len(parsed.get("organisation_units", {}))
+        stat = os.stat(target_path)
+        last_mod = datetime.fromtimestamp(stat.st_mtime).isoformat(timespec="seconds")
+
+        logger.info(
+            "Global mapping file uploaded and written to %s (DEs=%d, OUs=%d)",
+            target_path, de_count, ou_count
+        )
         
-        # Save content
-        with open(target_path, "wb") as f:
-            shutil.copyfileobj(file.file, f)
-            
-        logger.info("Global mapping file uploaded and written to %s", target_path)
-        
-        # Clear cached transform state to force re-evaluation
-        for partner_id in active_state:
+        # Clear cached transform state and reload fresh mappings for every active partner
+        fresh_loader = get_config_loader()
+        for partner_id in list(active_state.keys()):
             active_state[partner_id]["transformed_df"] = None
             active_state[partner_id]["validation_report"] = None
-            active_state[partner_id]["partner_config"] = get_config_loader().get_partner_config(partner_id)
+            try:
+                active_state[partner_id]["partner_config"] = fresh_loader.get_partner_config(partner_id)
+            except KeyError:
+                pass
             
         log_action(
             current_user["username"],
             "Upload Mappings",
-            f"Uploaded new global Excel mappings.xlsx file: {file.filename}",
+            f"Uploaded new global Excel mappings.xlsx file: {filename} (DEs={de_count}, OUs={ou_count})",
             request.client.host
         )
-        return {"status": "success", "message": "Global mappings.xlsx successfully updated."}
+        return {
+            "status": "success",
+            "message": f"Global mappings.xlsx updated successfully ({de_count} Data Elements, {ou_count} Organisation Units loaded).",
+            "filename": filename,
+            "data_elements_count": de_count,
+            "organisation_units_count": ou_count,
+            "last_modified": last_mod
+        }
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error("Failed to upload mapping file: %s", e)
         raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        for p in (tmp_raw_path, tmp_xlsx_path):
+            if p and os.path.exists(p):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
 
 @app.get("/api/mapping/download")
 @app.get("/api/mapping/download/{partner_id}")
 def download_mapping_file(request: Request, partner_id: Optional[str] = None, current_user: Dict[str, Any] = Depends(get_current_user)):
-    """Serves the global mappings.xlsx file for editing."""
+    """Serves the global mappings.xlsx file for editing without browser caching."""
     try:
         loader = get_config_loader()
         target_path = os.path.join(loader.mappings_dir, "mappings.xlsx")
@@ -747,8 +929,15 @@ def download_mapping_file(request: Request, partner_id: Optional[str] = None, cu
         return FileResponse(
             path=target_path,
             filename="mappings.xlsx",
-            media_type="application/octet-stream"
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={
+                "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+                "Pragma": "no-cache",
+                "Expires": "0"
+            }
         )
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error("Failed downloading mappings.xlsx: %s", e)
         raise HTTPException(status_code=500, detail=str(e))
@@ -786,7 +975,8 @@ def save_env_variables(vars_dict: dict):
     logger.info("Saved credentials to .env")
 
 def generate_template_with_missing_keys(partner_id: str, state: dict):
-    """Generates/Updates mappings.xlsx with newly discovered source UIDs, preserving existing labels."""
+    """Non-destructively appends newly discovered unmapped source UIDs to mappings.xlsx, preserving all existing rows."""
+    tmp_path = None
     try:
         loader = get_config_loader()
         mapping_path = os.path.join(loader.mappings_dir, "mappings.xlsx")
@@ -796,71 +986,95 @@ def generate_template_with_missing_keys(partner_id: str, state: dict):
         current_de_map = partner_config["mappings"].get("data_elements", {})
         current_ou_map = partner_config["mappings"].get("organisation_units", {})
         
-        # Read existing details (Names, Provinces, Countries) from mappings.xlsx if exists
-        existing_de_details = {}
-        existing_ou_details = {}
+        # Preserve ALL existing rows (including already-present unmapped rows and metadata)
+        existing_de_rows = {}
+        existing_ou_rows = {}
         
         if os.path.exists(mapping_path):
             try:
                 with pd.ExcelFile(mapping_path) as xl:
-                    sheet_names_clean = [s.lower().strip().replace(" ", "_") for s in xl.sheet_names]
-                    
-                    # Data elements sheet
-                    if "data_elements" in sheet_names_clean:
-                        idx = sheet_names_clean.index("data_elements")
-                        df_de = xl.parse(xl.sheet_names[idx])
-                        for _, row in df_de.iterrows():
-                            src = str(row.iloc[0]).strip()
-                            name = str(row.iloc[2]).strip() if len(row) > 2 and not pd.isna(row.iloc[2]) else ""
-                            existing_de_details[src] = {"Name": name}
-                            
-                    # Organisation units sheet
-                    if "organisation_units" in sheet_names_clean:
-                        idx = sheet_names_clean.index("organisation_units")
-                        df_ou = xl.parse(xl.sheet_names[idx])
-                        for _, row in df_ou.iterrows():
-                            src = str(row.iloc[0]).strip()
-                            name = str(row.iloc[2]).strip() if len(row) > 2 and not pd.isna(row.iloc[2]) else ""
-                            province = str(row.iloc[3]).strip() if len(row) > 3 and not pd.isna(row.iloc[3]) else ""
-                            country = str(row.iloc[4]).strip() if len(row) > 4 and not pd.isna(row.iloc[4]) else ""
-                            existing_ou_details[src] = {"Name": name, "Province": province, "Country": country}
+                    for sheet_name in xl.sheet_names:
+                        norm = sheet_name.lower().strip().replace(" ", "_")
+                        if "data_element" in norm:
+                            df_de = xl.parse(sheet_name, dtype=str)
+                            for _, row in df_de.iterrows():
+                                src = str(row.iloc[0]).strip() if len(row) > 0 and pd.notna(row.iloc[0]) else ""
+                                if not src or src.lower() in ("nan", "none"):
+                                    continue
+                                dst = str(row.iloc[1]).strip() if len(row) > 1 and pd.notna(row.iloc[1]) else ""
+                                name = str(row.iloc[2]).strip() if len(row) > 2 and pd.notna(row.iloc[2]) else ""
+                                existing_de_rows[src] = {
+                                    "Source UID": src,
+                                    "Destination UID": "" if dst.lower() in ("nan", "none") else dst,
+                                    "Name": "" if name.lower() in ("nan", "none") else name
+                                }
+                        elif "organisation_unit" in norm or "organization_unit" in norm or "org_unit" in norm:
+                            df_ou = xl.parse(sheet_name, dtype=str)
+                            for _, row in df_ou.iterrows():
+                                src = str(row.iloc[0]).strip() if len(row) > 0 and pd.notna(row.iloc[0]) else ""
+                                if not src or src.lower() in ("nan", "none"):
+                                    continue
+                                dst = str(row.iloc[1]).strip() if len(row) > 1 and pd.notna(row.iloc[1]) else ""
+                                name = str(row.iloc[2]).strip() if len(row) > 2 and pd.notna(row.iloc[2]) else ""
+                                province = str(row.iloc[3]).strip() if len(row) > 3 and pd.notna(row.iloc[3]) else ""
+                                country = str(row.iloc[4]).strip() if len(row) > 4 and pd.notna(row.iloc[4]) else ""
+                                existing_ou_rows[src] = {
+                                    "Source UID": src,
+                                    "Destination UID": "" if dst.lower() in ("nan", "none") else dst,
+                                    "Name": "" if name.lower() in ("nan", "none") else name,
+                                    "Province": "" if province.lower() in ("nan", "none") else province,
+                                    "Country": "" if country.lower() in ("nan", "none") else country
+                                }
             except Exception as e:
                 logger.warning("Could not read existing mapping details: %s", e)
-                
-        # Assemble Data Elements rows
-        de_rows = []
+
+        # Ensure all currently mapped items are represented
         for src, dst in current_de_map.items():
-            de_rows.append({
-                "Source UID": src,
-                "Destination UID": dst,
-                "Name": existing_de_details.get(src, {}).get("Name", "")
-            })
-        for src in report.missing_data_elements:
-            if src not in current_de_map:
-                de_rows.append({"Source UID": src, "Destination UID": "", "Name": ""})
-                
-        # Assemble Organisation Units rows
-        ou_rows = []
+            if src not in existing_de_rows:
+                existing_de_rows[src] = {"Source UID": src, "Destination UID": dst, "Name": ""}
         for src, dst in current_ou_map.items():
-            details = existing_ou_details.get(src, {"Name": "", "Province": "", "Country": ""})
-            ou_rows.append({
-                "Source UID": src,
-                "Destination UID": dst,
-                "Name": details.get("Name", ""),
-                "Province": details.get("Province", ""),
-                "Country": details.get("Country", "")
-            })
-        for src in report.missing_organisation_units:
-            if src not in current_ou_map:
-                ou_rows.append({"Source UID": src, "Destination UID": "", "Name": "", "Province": "", "Country": ""})
-                
-        with pd.ExcelWriter(mapping_path, engine="openpyxl") as writer:
-            pd.DataFrame(de_rows).to_excel(writer, sheet_name="data_elements", index=False)
-            pd.DataFrame(ou_rows).to_excel(writer, sheet_name="organisation_units", index=False)
-            
-        logger.info("Auto-updated missing mappings template at %s", mapping_path)
+            if src not in existing_ou_rows:
+                existing_ou_rows[src] = {"Source UID": src, "Destination UID": dst, "Name": "", "Province": "", "Country": ""}
+
+        # Append only truly new unmapped UIDs
+        added_de = 0
+        for src in sorted(report.missing_data_elements):
+            if src not in existing_de_rows:
+                existing_de_rows[src] = {"Source UID": src, "Destination UID": "", "Name": ""}
+                added_de += 1
+
+        added_ou = 0
+        for src in sorted(report.missing_organisation_units):
+            if src not in existing_ou_rows:
+                existing_ou_rows[src] = {"Source UID": src, "Destination UID": "", "Name": "", "Province": "", "Country": ""}
+                added_ou += 1
+
+        # Skip rewriting file if nothing new needs to be added
+        if added_de == 0 and added_ou == 0 and os.path.exists(mapping_path):
+            logger.info("All missing UIDs are already listed in %s; skipping rewrite.", mapping_path)
+            return
+
+        de_df = pd.DataFrame(list(existing_de_rows.values()), columns=["Source UID", "Destination UID", "Name"])
+        ou_df = pd.DataFrame(list(existing_ou_rows.values()), columns=["Source UID", "Destination UID", "Name", "Province", "Country"])
+
+        tmp_path = os.path.join(loader.mappings_dir, f".mappings_template_{uuid.uuid4().hex[:8]}.xlsx")
+        with pd.ExcelWriter(tmp_path, engine="openpyxl") as writer:
+            de_df.to_excel(writer, sheet_name="data_elements", index=False)
+            ou_df.to_excel(writer, sheet_name="organisation_units", index=False)
+
+        os.replace(tmp_path, mapping_path)
+        tmp_path = None
+        logger.info("Auto-updated missing mappings template at %s (+%d DEs, +%d OUs)", mapping_path, added_de, added_ou)
+    except PermissionError:
+        logger.warning("Skipped auto-updating mappings.xlsx because it is open in another program.")
     except Exception as e:
         logger.error("Background template generation failed: %s", e)
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
 
 # Serve single-page app HTML
 @app.get("/")

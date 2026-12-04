@@ -12,9 +12,11 @@ document.addEventListener('DOMContentLoaded', () => {
     let loadedSources = {};
     let activePartnerId = "";
     let activeReportId = "";
+    let activeSourceId = "";
     let selectedYear = "2026";
-    let selectedMonth = "06";
+    let selectedMonth = "01";
     let systemLogs = [];
+    let lastValidationSummary = null;
 
     // --- DOM ELEMENT REFERENCES ---
     const tabButtons = document.querySelectorAll('.nav-tab');
@@ -23,6 +25,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // Importer Tab Controls
     const selectPartner = document.getElementById('select-partner');
     const selectReport = document.getElementById('select-report');
+    const selectSource = document.getElementById('select-source');
     const selectYear = document.getElementById('select-year');
     const selectMonth = document.getElementById('select-month');
     const lblPartnerAoc = document.getElementById('lbl-partner-aoc');
@@ -37,8 +40,16 @@ document.addEventListener('DOMContentLoaded', () => {
     const consoleLogs = document.getElementById('console-logs');
     const btnClearLogs = document.getElementById('btn-clear-logs');
 
+    // Sync initial Year/Month with DOM defaults
+    if (selectYear) selectedYear = selectYear.value;
+    if (selectMonth) selectedMonth = selectMonth.value;
+
     // Mappings Tab Controls
     const btnDownloadMapping = document.getElementById('btn-download-mapping');
+    const btnRefreshMappingInfo = document.getElementById('btn-refresh-mapping-info');
+    const lblMappingDeCount = document.getElementById('lbl-mapping-de-count');
+    const lblMappingOuCount = document.getElementById('lbl-mapping-ou-count');
+    const lblMappingLastUpdated = document.getElementById('lbl-mapping-last-updated');
     const mappingDragArea = document.getElementById('mapping-drag-area');
     const fileMappingUpload = document.getElementById('file-mapping-upload');
     const uploadFileInfo = document.getElementById('upload-file-info');
@@ -85,6 +96,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
             if (targetTab === 'dashboard-tab') {
                 runConnectionHealthChecks();
+            } else if (targetTab === 'mappings-tab') {
+                fetchMappingInfo();
             } else if (targetTab === 'settings-tab') {
                 fetchSettings();
                 fetchUsers();
@@ -113,7 +126,24 @@ document.addEventListener('DOMContentLoaded', () => {
     async function initApp() {
         logToConsole("Initializing DHIS2 Data Importer application...", "info");
         await fetchPartnersAndReports();
+        await fetchMappingInfo();
         await runConnectionHealthChecks();
+    }
+
+    function escapeHtml(str) {
+        return String(str ?? '')
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
+    }
+
+    function formatSourceOptionLabel(sourceId, srcObj) {
+        const label = srcObj?.name ? `${srcObj.name} [${sourceId}]` : sourceId;
+        const user = srcObj?.username ? srcObj.username : 'no-user';
+        const url = srcObj?.base_url || sourceId;
+        return `${label} (${user} @ ${url})`;
     }
 
     // --- API: HEALTH CHECK STATUSES ---
@@ -121,22 +151,26 @@ document.addEventListener('DOMContentLoaded', () => {
         logToConsole("Running connection health checks...", "info");
         updateHealthCard('health-dest-card', 'Checking...', 'yellow');
 
-        // Dynamically build health check cards for source servers
+        // Dynamically build health check cards for each configured source credential
         const grid = document.getElementById('dashboard-health-grid');
         const destCard = document.getElementById('health-dest-card');
         grid.innerHTML = '';
         grid.appendChild(destCard);
 
-        Object.keys(loadedSources).forEach(sourceUrl => {
-            const safeId = sourceUrl.replace(/[^a-zA-Z0-9]/g, '-');
+        Object.keys(loadedSources).forEach(sourceId => {
+            const srcObj = loadedSources[sourceId] || {};
+            const safeId = sourceId.replace(/[^a-zA-Z0-9]/g, '-');
+            const titleText = srcObj.name ? `${srcObj.name} (${sourceId})` : `Source: ${sourceId}`;
+            const userText = srcObj.username ? `User: ${srcObj.username}` : '';
             const card = document.createElement('div');
             card.className = 'card status-card';
             card.id = `health-source-${safeId}`;
             card.innerHTML = `
                 <div class="status-indicator yellow"></div>
                 <div class="card-body">
-                    <h3>Source Server</h3>
-                    <p class="server-url" style="word-break: break-all;">${sourceUrl}</p>
+                    <h3>${escapeHtml(titleText)}</h3>
+                    <p class="server-url" style="word-break: break-all;">${escapeHtml(srcObj.base_url || sourceId)}</p>
+                    ${userText ? `<p style="font-size: 0.8em; color: #555; margin: 0 0 8px 0;">${escapeHtml(userText)}</p>` : ''}
                     <span class="badge badge-warning">Checking...</span>
                 </div>
             `;
@@ -156,9 +190,9 @@ document.addEventListener('DOMContentLoaded', () => {
                 }
 
                 const sources = data.sources || {};
-                Object.keys(sources).forEach(sourceUrl => {
-                    const s_status = sources[sourceUrl];
-                    const safeId = sourceUrl.replace(/[^a-zA-Z0-9]/g, '-');
+                Object.keys(sources).forEach(sourceId => {
+                    const s_status = sources[sourceId];
+                    const safeId = sourceId.replace(/[^a-zA-Z0-9]/g, '-');
                     const cardId = `health-source-${safeId}`;
                     if (s_status.status === 'Connected') {
                         updateHealthCard(cardId, `Online (v${s_status.version})`, 'green', s_status.error);
@@ -172,8 +206,8 @@ document.addEventListener('DOMContentLoaded', () => {
         } catch (error) {
             logToConsole(`Failed to retrieve health status: ${error}`, "error");
             updateHealthCard('health-dest-card', 'Error', 'red', error.message);
-            Object.keys(loadedSources).forEach(sourceUrl => {
-                const safeId = sourceUrl.replace(/[^a-zA-Z0-9]/g, '-');
+            Object.keys(loadedSources).forEach(sourceId => {
+                const safeId = sourceId.replace(/[^a-zA-Z0-9]/g, '-');
                 updateHealthCard(`health-source-${safeId}`, 'Error', 'red', error.message);
             });
         }
@@ -229,6 +263,17 @@ document.addEventListener('DOMContentLoaded', () => {
                     selectReport.appendChild(opt);
                 });
 
+                // Populate Source Credentials dropdown on Import Data tab
+                if (selectSource) {
+                    selectSource.innerHTML = '<option value="">Auto (Report default / Match URL)</option>';
+                    Object.keys(loadedSources).forEach(sourceId => {
+                        const opt = document.createElement('option');
+                        opt.value = sourceId;
+                        opt.textContent = formatSourceOptionLabel(sourceId, loadedSources[sourceId]);
+                        selectSource.appendChild(opt);
+                    });
+                }
+
                 document.getElementById('lbl-dest-url').textContent = "Target Central Instance";
             }
         } catch (error) {
@@ -251,8 +296,26 @@ document.addEventListener('DOMContentLoaded', () => {
 
     selectReport.addEventListener('change', () => {
         activeReportId = selectReport.value;
+        if (selectSource) {
+            const rep = loadedReports[activeReportId];
+            const configuredSourceId = rep && rep.source_id ? rep.source_id : "";
+            if (configuredSourceId && loadedSources[configuredSourceId]) {
+                selectSource.value = configuredSourceId;
+                activeSourceId = configuredSourceId;
+            } else {
+                selectSource.value = "";
+                activeSourceId = "";
+            }
+        }
         resetPipelineWizard();
     });
+
+    if (selectSource) {
+        selectSource.addEventListener('change', () => {
+            activeSourceId = selectSource.value;
+            resetPipelineWizard();
+        });
+    }
 
     selectYear.addEventListener('change', () => {
         selectedYear = selectYear.value;
@@ -267,6 +330,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // --- PIPELINE RUN WORKFLOWS ---
 
     function resetPipelineWizard() {
+        lastValidationSummary = null;
         btnValidate.setAttribute('disabled', 'true');
         btnDryRun.setAttribute('disabled', 'true');
         btnImport.setAttribute('disabled', 'true');
@@ -289,7 +353,8 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         const periodVal = `${selectedYear}${selectedMonth}`;
-        logToConsole(`Starting extraction for partner ${activePartnerId} using report ${activeReportId} for period ${periodVal}...`, "info");
+        const chosenSourceId = selectSource ? selectSource.value : "";
+        logToConsole(`Starting extraction for partner ${activePartnerId} using report ${activeReportId} for period ${periodVal}${chosenSourceId ? ` (credential: ${chosenSourceId})` : ''}...`, "info");
         pipelineStatusText.textContent = "Extracting records from source pivot table...";
         btnExtract.setAttribute('disabled', 'true');
         
@@ -301,18 +366,24 @@ document.addEventListener('DOMContentLoaded', () => {
                     partner_id: activePartnerId,
                     report_id: activeReportId,
                     year: selectedYear,
-                    month: selectedMonth
+                    month: selectedMonth,
+                    source_id: chosenSourceId || null
                 })
             });
             const data = await res.json();
 
             if (res.ok && data.status === 'success') {
-                logToConsole(`Extraction completed. Raw records found: ${data.records_extracted}`, "success");
-                pipelineStatusText.textContent = `Records extracted: ${data.records_extracted}. Ready for validation.`;
+                const credInfo = data.source_id ? ` via credential '${data.source_id}' (${data.source_username || 'N/A'})` : '';
+                logToConsole(`Extraction completed${credInfo}. Raw records found: ${data.records_extracted} (OUs: ${data.unique_org_units}, DEs: ${data.unique_data_elements})`, "success");
+                pipelineStatusText.textContent = `Records extracted: ${data.records_extracted} (${data.unique_org_units} Org Units, ${data.unique_data_elements} Data Elements). Ready for validation.`;
                 
                 document.getElementById('step-extract').className = 'wizard-step completed';
                 document.getElementById('step-validate').className = 'wizard-step active';
                 btnValidate.removeAttribute('disabled');
+                btnDryRun.setAttribute('disabled', 'true');
+                btnImport.setAttribute('disabled', 'true');
+                validationAlertBox.classList.add('hide');
+                lastValidationSummary = null;
             } else {
                 throw new Error(data.detail || "Server extraction failed.");
             }
@@ -340,26 +411,42 @@ document.addEventListener('DOMContentLoaded', () => {
             const data = await res.json();
 
             if (res.ok && data.status === 'success') {
-                logToConsole("Validation step completed.", "info");
+                lastValidationSummary = data;
+                logToConsole(
+                    `Validation completed: Org Units mapped=${data.mapped_ou_count}/${data.total_ou_count}, ` +
+                    `Data Elements mapped=${data.mapped_de_count}/${data.total_de_count}, ` +
+                    `Transferable records=${data.mapped_records_count}/${data.total_records}.`,
+                    data.is_valid ? "success" : (data.can_partial_import ? "warning" : "error")
+                );
+
                 if (previewCard) {
                     renderPreviewTable(data.preview);
                     previewCard.classList.remove('hide');
                 }
-                
+
+                showValidationAlert(data);
+
                 if (data.is_valid) {
-                    logToConsole("All records successfully mapped and checked. Ready for Import/Simulation.", "success");
-                    pipelineStatusText.textContent = "Mappings validated successfully! Ready for Dry Run or Import.";
-                    
+                    pipelineStatusText.textContent =
+                        `All mappings validated! ${data.mapped_ou_count}/${data.total_ou_count} Org Units mapped (${data.mapped_records_count} records ready). Ready for Dry Run or Import.`;
+                    document.getElementById('step-validate').className = 'wizard-step completed';
+                    document.getElementById('step-dryrun').className = 'wizard-step active';
+                    btnDryRun.removeAttribute('disabled');
+                    btnImport.removeAttribute('disabled');
+                } else if (data.can_partial_import) {
+                    pipelineStatusText.textContent =
+                        `Partial mapping: ${data.mapped_ou_count} of ${data.total_ou_count} Org Units mapped ` +
+                        `(${data.mapped_records_count} of ${data.total_records} records ready to transfer; ${data.unmapped_records_count} unmapped will be skipped).`;
                     document.getElementById('step-validate').className = 'wizard-step completed';
                     document.getElementById('step-dryrun').className = 'wizard-step active';
                     btnDryRun.removeAttribute('disabled');
                     btnImport.removeAttribute('disabled');
                 } else {
-                    logToConsole(`Validation failed. Missing mappings found: DEs=${data.missing_de_count}, OUs=${data.missing_ou_count}`, "warning");
-                    pipelineStatusText.textContent = "Error in mapping validation. New unmapped UIDs were found.";
-                    
+                    pipelineStatusText.textContent =
+                        `Validation blocked: ${data.mapped_ou_count}/${data.total_ou_count} Org Units mapped, 0 transferable records (or configuration error).`;
                     document.getElementById('step-validate').className = 'wizard-step active';
-                    showValidationAlert(data);
+                    btnDryRun.setAttribute('disabled', 'true');
+                    btnImport.setAttribute('disabled', 'true');
                 }
             } else {
                 throw new Error(data.detail || "Server validation failed.");
@@ -398,11 +485,62 @@ document.addEventListener('DOMContentLoaded', () => {
 
     function showValidationAlert(data) {
         validationAlertBox.innerHTML = '';
-        
+
+        const isFullSuccess = data.is_valid;
+        const isPartial = !data.is_valid && data.can_partial_import;
+
+        const bgColor = isFullSuccess ? '#f3f9f4' : (isPartial ? '#fff8e6' : '#ffeef0');
+        const borderColor = isFullSuccess ? '#107c41' : (isPartial ? '#e67e22' : '#d83b01');
+        const titleColor = isFullSuccess ? '#107c41' : (isPartial ? '#b75c00' : '#d83b01');
+        const titleText = isFullSuccess
+            ? '✅ Validation Passed — 100% Mapped'
+            : (isPartial
+                ? '⚠️ Partial Mapping — Mapped Records Ready for Transfer'
+                : '❌ Validation Blocked — Errors or No Mapped Records');
+
         let contentHtml = `
-            <div style="background-color: #ffeef0; border-left: 5px solid #d83b01; padding: 15px; border-radius: 4px; font-family: sans-serif; display: flex; flex-direction: column; gap: 12px;">
-                <h4 style="color: #d83b01; margin: 0 0 5px 0; font-size: 1.1em;">[⚠️] Validation Findings / Errors Detected</h4>
+            <div style="background-color: ${bgColor}; border-left: 5px solid ${borderColor}; padding: 15px; border-radius: 4px; font-family: inherit; display: flex; flex-direction: column; gap: 12px;">
+                <h4 style="color: ${titleColor}; margin: 0; font-size: 1.08em;">${titleText}</h4>
+
+                <!-- Mapping Coverage Summary Cards -->
+                <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px;">
+                    <div style="background: #fff; border: 1px solid #e0e4e8; border-radius: 6px; padding: 10px 12px;">
+                        <div style="font-size: 0.78em; color: #666; text-transform: uppercase;">Organisation Units</div>
+                        <div style="font-size: 1.25em; font-weight: 700; color: ${data.mapped_ou_count > 0 ? '#107c41' : '#c62828'};">
+                            ${data.mapped_ou_count} / ${data.total_ou_count} mapped
+                        </div>
+                        <div style="font-size: 0.8em; color: #666;">${data.missing_ou_count} unmapped</div>
+                    </div>
+                    <div style="background: #fff; border: 1px solid #e0e4e8; border-radius: 6px; padding: 10px 12px;">
+                        <div style="font-size: 0.78em; color: #666; text-transform: uppercase;">Data Elements</div>
+                        <div style="font-size: 1.25em; font-weight: 700; color: ${data.mapped_de_count > 0 ? '#107c41' : '#c62828'};">
+                            ${data.mapped_de_count} / ${data.total_de_count} mapped
+                        </div>
+                        <div style="font-size: 0.8em; color: #666;">${data.missing_de_count} unmapped</div>
+                    </div>
+                    <div style="background: #fff; border: 1px solid #e0e4e8; border-radius: 6px; padding: 10px 12px;">
+                        <div style="font-size: 0.78em; color: #666; text-transform: uppercase;">Records Ready to Transfer</div>
+                        <div style="font-size: 1.25em; font-weight: 700; color: ${data.mapped_records_count > 0 ? '#005a9c' : '#c62828'};">
+                            ${data.mapped_records_count} / ${data.total_records} records
+                        </div>
+                        <div style="font-size: 0.8em; color: #666;">${data.unmapped_records_count} will be skipped</div>
+                    </div>
+                </div>
         `;
+
+        // Partial transfer option toggle
+        if (isPartial) {
+            contentHtml += `
+                <div style="background: #fff; border: 1px solid #f0c36d; border-radius: 6px; padding: 10px 12px; display: flex; align-items: center; gap: 10px;">
+                    <input type="checkbox" id="chk-allow-partial-import" checked style="width: 18px; height: 18px; cursor: pointer;">
+                    <label for="chk-allow-partial-import" style="cursor: pointer; font-size: 0.92em; color: #333; margin: 0;">
+                        <strong>Allow partial transfer:</strong> Transfer the <strong>${data.mapped_records_count}</strong> mapped records
+                        (<strong>${data.mapped_ou_count}</strong> of ${data.total_ou_count} Org Units) to the destination server and skip the
+                        <strong>${data.unmapped_records_count}</strong> unmapped records.
+                    </label>
+                </div>
+            `;
+        }
         
         // 1. Critical Errors
         if (data.errors && data.errors.length > 0) {
@@ -410,7 +548,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 <div>
                     <strong style="color: #d83b01; font-size: 0.9em;">Critical Configuration Errors:</strong>
                     <ul style="margin: 5px 0 0 20px; padding: 0; font-size: 0.85em; color: #333; line-height: 1.4;">
-                        ${data.errors.map(err => `<li>${err}</li>`).join('')}
+                        ${data.errors.map(err => `<li>${escapeHtml(err)}</li>`).join('')}
                     </ul>
                 </div>
             `;
@@ -420,8 +558,8 @@ document.addEventListener('DOMContentLoaded', () => {
         if (data.missing_de_count > 0) {
             contentHtml += `
                 <div>
-                    <strong style="color: #d83b01; font-size: 0.9em;">Missing Data Element Mappings (${data.missing_de_count}):</strong>
-                    <div style="font-size: 0.8em; color: #555; background: #fff; padding: 8px; border: 1px solid #ddd; border-radius: 4px; max-height: 120px; overflow-y: auto; margin-top: 5px; font-family: monospace; white-space: pre-wrap; line-height: 1.4;">${data.missing_de_list.join('\n')}</div>
+                    <strong style="color: ${titleColor}; font-size: 0.9em;">Unmapped Data Elements (${data.missing_de_count}):</strong>
+                    <div style="font-size: 0.8em; color: #555; background: #fff; padding: 8px; border: 1px solid #ddd; border-radius: 4px; max-height: 120px; overflow-y: auto; margin-top: 5px; font-family: monospace; white-space: pre-wrap; line-height: 1.4;">${escapeHtml(data.missing_de_list.join('\n'))}</div>
                 </div>
             `;
         }
@@ -430,8 +568,8 @@ document.addEventListener('DOMContentLoaded', () => {
         if (data.missing_ou_count > 0) {
             contentHtml += `
                 <div>
-                    <strong style="color: #d83b01; font-size: 0.9em;">Missing Organisation Unit Mappings (${data.missing_ou_count}):</strong>
-                    <div style="font-size: 0.8em; color: #555; background: #fff; padding: 8px; border: 1px solid #ddd; border-radius: 4px; max-height: 120px; overflow-y: auto; margin-top: 5px; font-family: monospace; white-space: pre-wrap; line-height: 1.4;">${data.missing_ou_list.join('\n')}</div>
+                    <strong style="color: ${titleColor}; font-size: 0.9em;">Unmapped Organisation Units (${data.missing_ou_count}):</strong>
+                    <div style="font-size: 0.8em; color: #555; background: #fff; padding: 8px; border: 1px solid #ddd; border-radius: 4px; max-height: 120px; overflow-y: auto; margin-top: 5px; font-family: monospace; white-space: pre-wrap; line-height: 1.4;">${escapeHtml(data.missing_ou_list.join('\n'))}</div>
                 </div>
             `;
         }
@@ -441,20 +579,20 @@ document.addEventListener('DOMContentLoaded', () => {
             contentHtml += `
                 <div>
                     <strong style="color: #d83b01; font-size: 0.9em;">Invalid Period Formats (${data.invalid_periods_count}):</strong>
-                    <div style="font-size: 0.8em; color: #555; background: #fff; padding: 8px; border: 1px solid #ddd; border-radius: 4px; max-height: 80px; overflow-y: auto; margin-top: 5px; font-family: monospace; white-space: pre-wrap; line-height: 1.4;">${data.invalid_periods_list.join('\n')}</div>
+                    <div style="font-size: 0.8em; color: #555; background: #fff; padding: 8px; border: 1px solid #ddd; border-radius: 4px; max-height: 80px; overflow-y: auto; margin-top: 5px; font-family: monospace; white-space: pre-wrap; line-height: 1.4;">${escapeHtml(data.invalid_periods_list.join('\n'))}</div>
                 </div>
             `;
         }
         
-        // 5. Download Button & Tips (if mapping errors exist)
+        // 5. Download Button & Tips (if missing mappings exist)
         if (data.missing_de_count > 0 || data.missing_ou_count > 0) {
             contentHtml += `
-                <div style="margin-top: 5px; border-top: 1px solid #f5dcd3; padding-top: 12px;">
+                <div style="margin-top: 5px; border-top: 1px solid rgba(0,0,0,0.08); padding-top: 12px;">
                     <a href="/api/mapping/download?t=${Date.now()}" download style="background-color: #d83b01; color: white; padding: 8px 16px; text-decoration: none; border-radius: 4px; font-weight: bold; display: inline-block; font-size: 0.9em; box-shadow: 0 2px 4px rgba(0,0,0,0.1);">
                         📥 Download Updated Mapping Sheet
                     </a>
                     <p style="margin: 8px 0 0 0; font-size: 0.8em; color: #555; line-height: 1.4;">
-                        Open the file in Excel, fill in the blanks in the <strong>Destination UID</strong> and <strong>Name</strong> columns (along with <strong>Province</strong> and <strong>Country</strong> for Organisation Units), save it, and upload it using the mappings manager.
+                        To map the remaining items, open the Excel file, fill in <strong>Destination UID</strong>, save it, and upload it in <strong>Manage Mappings</strong>. Or proceed directly with <strong>Simulate Import</strong> / <strong>Import to Destination</strong> to transfer the mapped records now.
                     </p>
                 </div>
             `;
@@ -463,6 +601,27 @@ document.addEventListener('DOMContentLoaded', () => {
         contentHtml += `</div>`;
         validationAlertBox.innerHTML = contentHtml;
         validationAlertBox.classList.remove('hide');
+
+        // Bind partial import checkbox to enable/disable Dry Run & Import buttons
+        const chkPartial = document.getElementById('chk-allow-partial-import');
+        if (chkPartial) {
+            chkPartial.addEventListener('change', () => {
+                if (chkPartial.checked) {
+                    btnDryRun.removeAttribute('disabled');
+                    btnImport.removeAttribute('disabled');
+                } else {
+                    btnDryRun.setAttribute('disabled', 'true');
+                    btnImport.setAttribute('disabled', 'true');
+                }
+            });
+        }
+    }
+
+    function shouldIgnoreMissingMappings() {
+        if (!lastValidationSummary) return false;
+        if (lastValidationSummary.is_valid) return false;
+        const chkPartial = document.getElementById('chk-allow-partial-import');
+        return Boolean(lastValidationSummary.can_partial_import && (!chkPartial || chkPartial.checked));
     }
 
     // 3. DRY RUN (SIMULATION)
@@ -470,7 +629,7 @@ document.addEventListener('DOMContentLoaded', () => {
         logToConsole("Starting Dry Run import simulation to target server...", "info");
         pipelineStatusText.textContent = "Simulating data write on DHIS2...";
         btnDryRun.setAttribute('disabled', 'true');
-        const ignoreMissing = !document.getElementById('step-validate').classList.contains('completed');
+        const ignoreMissing = shouldIgnoreMissingMappings();
         
         try {
             const res = await fetch('/api/dry-run', {
@@ -482,9 +641,9 @@ document.addEventListener('DOMContentLoaded', () => {
 
             if (res.ok && data.status === 'success') {
                 logToConsole(`Dry Run finished. Server status: ${data.import_status}`, "success");
-                logToConsole(`Summary: Extracted=${data.records_extracted}, Mapped=${data.records_transformed}, MarkComplete=${data.will_mark_complete}`, "info");
+                logToConsole(`Summary: Extracted=${data.records_extracted}, Ready to Transfer=${data.records_transformed}, Skipped=${data.skipped_records || 0}, MarkComplete=${data.will_mark_complete}`, "info");
                 
-                pipelineStatusText.textContent = `Simulation completed! Status: ${data.import_status}. Ready for definitive Import.`;
+                pipelineStatusText.textContent = data.message || `Simulation completed! Ready for definitive Import (${data.records_transformed} records).`;
                 document.getElementById('step-dryrun').className = 'wizard-step completed';
                 document.getElementById('step-import').className = 'wizard-step active';
             } else {
@@ -500,6 +659,20 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // 4. IMPORT STEP
     btnImport.addEventListener('click', () => {
+        const msgEl = document.getElementById('modal-confirm-import-msg');
+        if (msgEl && lastValidationSummary) {
+            const s = lastValidationSummary;
+            if (!s.is_valid && s.can_partial_import) {
+                msgEl.innerHTML =
+                    `<strong>Partial Transfer:</strong> You are about to transfer <strong>${s.mapped_records_count} of ${s.total_records}</strong> mapped records ` +
+                    `(<strong>${s.mapped_ou_count} of ${s.total_ou_count}</strong> Organisation Units mapped) to the central DHIS2 server. ` +
+                    `The remaining <strong>${s.unmapped_records_count}</strong> unmapped records will be skipped. Do you want to proceed?`;
+            } else {
+                msgEl.innerHTML =
+                    `You are about to transfer all <strong>${s.mapped_records_count}</strong> mapped records ` +
+                    `(<strong>${s.mapped_ou_count}</strong> Organisation Units) permanently to the central DHIS2 server. Do you want to proceed?`;
+            }
+        }
         modalConfirmImport.classList.remove('hide');
     });
 
@@ -510,9 +683,9 @@ document.addEventListener('DOMContentLoaded', () => {
     btnModalConfirm.addEventListener('click', async () => {
         modalConfirmImport.classList.add('hide');
         const complete = false;
-        const ignoreMissing = !document.getElementById('step-validate').classList.contains('completed');
+        const ignoreMissing = shouldIgnoreMissingMappings();
         
-        logToConsole("Executing LIVE import to target DHIS2 server...", "warning");
+        logToConsole(`Executing LIVE import to target DHIS2 server${ignoreMissing ? ' (Partial Transfer mode)' : ''}...`, "warning");
         pipelineStatusText.textContent = "Executing final data import...";
         btnImport.setAttribute('disabled', 'true');
         btnDryRun.setAttribute('disabled', 'true');
@@ -530,8 +703,9 @@ document.addEventListener('DOMContentLoaded', () => {
             const data = await res.json();
 
             if (res.ok && data.status === 'success') {
-                logToConsole("LIVE IMPORT COMPLETED SUCCESSFULLY!", "success");
                 const total = data.total_records || 0;
+                const extracted = data.records_extracted || total;
+                const skipped = data.skipped_records || 0;
                 const imported = data.import_count?.imported ?? 0;
                 const updated = data.import_count?.updated ?? 0;
                 const ignored = data.import_count?.ignored ?? 0;
@@ -541,15 +715,23 @@ document.addEventListener('DOMContentLoaded', () => {
                     statusVal = 'SUCCESS';
                 }
                 
-                logToConsole(`Outcome Status: ${statusVal}`, "success");
+                logToConsole(`LIVE IMPORT COMPLETED! Outcome Status: ${statusVal}`, "success");
                 logToConsole(`Message: ${data.message}`, "info");
-                logToConsole(`Records written: Imported=${imported}, Updated=${updated}, Ignored=${ignored}`, "info");
+                logToConsole(`Submitted: ${total}/${extracted} (Skipped unmapped: ${skipped}) | DHIS2 Result: Imported=${imported}, Updated=${updated}, Ignored=${ignored}`, "info");
+
+                if (data.conflicts && data.conflicts.length > 0) {
+                    data.conflicts.forEach(c => {
+                        logToConsole(`DHIS2 Conflict: ${c.object ? `[${c.object}] ` : ''}${c.value || JSON.stringify(c)}`, "warning");
+                    });
+                }
                 
                 if (data.completion_report) {
                     logToConsole(`DataSet Completion Status: ${data.completion_report.status || 'N/A'}`, "info");
                 }
                 
-                pipelineStatusText.textContent = `Import completed! Status: ${statusVal}. Total records submitted: ${total} (Imported: ${imported}, Updated: ${updated}, Ignored: ${ignored}).`;
+                pipelineStatusText.textContent =
+                    `Import completed! Status: ${statusVal}. Submitted: ${total}/${extracted} mapped records ` +
+                    `(Imported: ${imported}, Updated: ${updated}, Ignored by DHIS2: ${ignored}, Skipped unmapped: ${skipped}).`;
                 document.getElementById('step-import').className = 'wizard-step completed';
             } else {
                 throw new Error(data.detail || "Server Live Import failed.");
@@ -565,12 +747,39 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // --- MAPPINGS MANAGEMENT ---
 
+    async function fetchMappingInfo() {
+        try {
+            const res = await fetch(`/api/mapping/info?t=${Date.now()}`, { cache: 'no-store' });
+            if (!res.ok) return;
+            const data = await res.json();
+            if (data.status === 'success') {
+                if (lblMappingDeCount) lblMappingDeCount.textContent = data.data_elements_count ?? 0;
+                if (lblMappingOuCount) lblMappingOuCount.textContent = data.organisation_units_count ?? 0;
+                if (lblMappingLastUpdated) {
+                    lblMappingLastUpdated.textContent = data.last_modified
+                        ? new Date(data.last_modified).toLocaleString()
+                        : 'Not found';
+                }
+            }
+        } catch (err) {
+            console.error("Failed to fetch mapping info:", err);
+        }
+    }
+
+    if (btnRefreshMappingInfo) {
+        btnRefreshMappingInfo.addEventListener('click', () => {
+            fetchMappingInfo();
+            logToConsole("Refreshed active mappings.xlsx summary.", "info");
+        });
+    }
+
     btnDownloadMapping.addEventListener('click', () => {
         logToConsole("Downloading global mappings.xlsx file...", "info");
-        window.location.href = "/api/mapping/download";
+        window.location.href = `/api/mapping/download?t=${Date.now()}`;
     });
 
     mappingDragArea.addEventListener('click', () => {
+        fileMappingUpload.value = "";
         fileMappingUpload.click();
     });
 
@@ -599,6 +808,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     async function handleMappingFileSelect(file) {
         uploadFileInfo.textContent = `Uploading ${file.name}...`;
+        uploadFileInfo.className = "margin-top-10 text-center font-bold";
         logToConsole(`Uploading global mapping file: ${file.name}...`, "info");
 
         const formData = new FormData();
@@ -612,13 +822,18 @@ document.addEventListener('DOMContentLoaded', () => {
             const data = await res.json();
 
             if (res.ok && data.status === 'success') {
-                uploadFileInfo.textContent = `✓ Global mapping sheet successfully updated!`;
+                const summaryMsg = `✓ Updated from ${data.filename || file.name}! Loaded ${data.data_elements_count} Data Elements and ${data.organisation_units_count} Organisation Units.`;
+                uploadFileInfo.textContent = summaryMsg;
                 uploadFileInfo.className = "margin-top-10 text-center font-bold text-success";
-                logToConsole("Global mapping file uploaded and applied successfully.", "success");
+                logToConsole(summaryMsg, "success");
                 fileMappingUpload.value = "";
+
+                await fetchMappingInfo();
                 
                 const isExtractDone = document.getElementById('step-extract').classList.contains('completed');
-                if (isExtractDone) {
+                if (isExtractDone && activePartnerId) {
+                    logToConsole("Re-running validation automatically with newly uploaded mappings...", "info");
+                    btnValidate.removeAttribute('disabled');
                     btnValidate.click();
                 }
             } else {
@@ -628,6 +843,7 @@ document.addEventListener('DOMContentLoaded', () => {
             uploadFileInfo.textContent = `Upload error: ${error.message}`;
             uploadFileInfo.className = "margin-top-10 text-center font-bold text-danger";
             logToConsole(`Upload failed: ${error.message}`, "error");
+            fileMappingUpload.value = "";
         }
     }
 
@@ -683,20 +899,58 @@ document.addEventListener('DOMContentLoaded', () => {
         tablePartnersBody.appendChild(tr);
     }
 
-    function renderSourcesTable(sources) {
-        tableSourcesBody.innerHTML = '';
-        Object.keys(sources).forEach(sUrl => {
-            const s = sources[sUrl];
-            appendSourceRow(s.base_url || sUrl, s.username || "", s.password || "");
+    function getCurrentSettingsSourcesList() {
+        const list = [];
+        tableSourcesBody.querySelectorAll('tr').forEach(row => {
+            const id = row.querySelector('.val-source-id')?.value.trim() || "";
+            const name = row.querySelector('.val-source-name')?.value.trim() || "";
+            const url = row.querySelector('.val-source-url')?.value.trim() || "";
+            const user = row.querySelector('.val-source-username')?.value.trim() || "";
+            if (id) {
+                list.push({ id, name, base_url: url, username: user });
+            }
+        });
+        return list;
+    }
+
+    function buildSourceOptionsHtml(selectedSourceId = "") {
+        const sourcesList = getCurrentSettingsSourcesList();
+        let html = `<option value="">Auto-match by URL</option>`;
+        sourcesList.forEach(s => {
+            const selected = s.id === selectedSourceId ? 'selected' : '';
+            const label = formatSourceOptionLabel(s.id, s);
+            html += `<option value="${escapeHtml(s.id)}" ${selected}>${escapeHtml(label)}</option>`;
+        });
+        // Preserve previously selected ID even if not yet listed
+        if (selectedSourceId && !sourcesList.some(s => s.id === selectedSourceId)) {
+            html += `<option value="${escapeHtml(selectedSourceId)}" selected>${escapeHtml(selectedSourceId)}</option>`;
+        }
+        return html;
+    }
+
+    function refreshReportSourceDropdowns() {
+        tableReportsBody.querySelectorAll('.val-report-source').forEach(sel => {
+            const currentVal = sel.value;
+            sel.innerHTML = buildSourceOptionsHtml(currentVal);
         });
     }
 
-    function appendSourceRow(url = "", user = "", pwd = "") {
+    function renderSourcesTable(sources) {
+        tableSourcesBody.innerHTML = '';
+        Object.keys(sources).forEach(sourceId => {
+            const s = sources[sourceId];
+            appendSourceRow(sourceId, s.name || "", s.base_url || sourceId, s.username || "", s.password || "");
+        });
+    }
+
+    function appendSourceRow(sourceId = "", name = "", url = "", user = "", pwd = "") {
         const tr = document.createElement('tr');
         tr.innerHTML = `
-            <td><input type="text" class="form-control val-source-url" value="${url}" placeholder="e.g. https://data.psi-mis.org" style="font-family: monospace;" required></td>
-            <td><input type="text" class="form-control val-source-username" value="${user}" placeholder="Username" required></td>
-            <td><input type="password" class="form-control val-source-password" value="${pwd}" placeholder="Password" required></td>
+            <td><input type="text" class="form-control val-source-id" value="${escapeHtml(sourceId)}" placeholder="e.g. psi_malawi" style="font-family: monospace;" required></td>
+            <td><input type="text" class="form-control val-source-name" value="${escapeHtml(name)}" placeholder="e.g. PSI Malawi Account"></td>
+            <td><input type="text" class="form-control val-source-url" value="${escapeHtml(url)}" placeholder="e.g. https://data.psi-mis.org" style="font-family: monospace;" required></td>
+            <td><input type="text" class="form-control val-source-username" value="${escapeHtml(user)}" placeholder="Username" required></td>
+            <td><input type="password" class="form-control val-source-password" value="${escapeHtml(pwd)}" placeholder="Password" required></td>
             <td><button type="button" class="btn btn-danger btn-sm btn-delete-row">Delete</button></td>
         `;
         tableSourcesBody.appendChild(tr);
@@ -706,24 +960,28 @@ document.addEventListener('DOMContentLoaded', () => {
         tableReportsBody.innerHTML = '';
         Object.keys(reports).forEach(rId => {
             const r = reports[rId];
-            appendReportRow(rId, r.name || "", r.pivot_table_url || "", r.data_set || "");
+            appendReportRow(rId, r.name || "", r.pivot_table_url || "", r.data_set || "", r.source_id || "");
         });
     }
 
-    function appendReportRow(id = "", name = "", url = "", dataSet = "") {
+    function appendReportRow(id = "", name = "", url = "", dataSet = "", sourceId = "") {
         const tr = document.createElement('tr');
         tr.innerHTML = `
-            <td><input type="text" class="form-control val-report-id" value="${id}" placeholder="e.g. psi_monthly" style="font-family: monospace;" required></td>
-            <td><input type="text" class="form-control val-report-name" value="${name}" placeholder="e.g. PSI Monthly Report" required></td>
-            <td><input type="text" class="form-control val-report-url" value="${url}" placeholder="e.g. https://data.psi-mis.org/api/analytics.csv?..." required></td>
-            <td><input type="text" class="form-control val-report-dataset" value="${dataSet}" placeholder="e.g. Target DataSet UID" style="font-family: monospace;" required></td>
+            <td><input type="text" class="form-control val-report-id" value="${escapeHtml(id)}" placeholder="e.g. psi_monthly" style="font-family: monospace;" required></td>
+            <td><input type="text" class="form-control val-report-name" value="${escapeHtml(name)}" placeholder="e.g. PSI Monthly Report" required></td>
+            <td><select class="form-control val-report-source">${buildSourceOptionsHtml(sourceId)}</select></td>
+            <td><input type="text" class="form-control val-report-url" value="${escapeHtml(url)}" placeholder="e.g. https://data.psi-mis.org/api/analytics.csv?..." required></td>
+            <td><input type="text" class="form-control val-report-dataset" value="${escapeHtml(dataSet)}" placeholder="e.g. Target DataSet UID" style="font-family: monospace;" required></td>
             <td><button type="button" class="btn btn-danger btn-sm btn-delete-row">Delete</button></td>
         `;
         tableReportsBody.appendChild(tr);
     }
 
     btnAddPartnerRow.addEventListener('click', () => appendPartnerRow());
-    btnAddSourceRow.addEventListener('click', () => appendSourceRow());
+    btnAddSourceRow.addEventListener('click', () => {
+        appendSourceRow();
+        refreshReportSourceDropdowns();
+    });
     btnAddReportRow.addEventListener('click', () => appendReportRow());
 
     tablePartnersBody.addEventListener('click', (e) => {
@@ -735,7 +993,12 @@ document.addEventListener('DOMContentLoaded', () => {
     tableSourcesBody.addEventListener('click', (e) => {
         if (e.target.classList.contains('btn-delete-row')) {
             e.target.closest('tr').remove();
+            refreshReportSourceDropdowns();
         }
+    });
+
+    tableSourcesBody.addEventListener('input', () => {
+        refreshReportSourceDropdowns();
     });
 
     tableReportsBody.addEventListener('click', (e) => {
@@ -772,18 +1035,25 @@ document.addEventListener('DOMContentLoaded', () => {
             }
         });
 
-        // 2. Gather Sources map
+        // 2. Gather Sources map (keyed by unique Credential ID so multiple credentials can share the same Base URL)
         const sourcesMap = {};
         const sRows = tableSourcesBody.querySelectorAll('tr');
         let hasSourceErrors = false;
+        let duplicateSourceId = null;
         
         sRows.forEach(row => {
+            const sId = row.querySelector('.val-source-id').value.trim();
+            const sName = row.querySelector('.val-source-name').value.trim();
             const sUrl = row.querySelector('.val-source-url').value.trim();
             const sUser = row.querySelector('.val-source-username').value.trim();
             const sPwd = row.querySelector('.val-source-password').value.trim();
 
-            if (sUrl) {
-                sourcesMap[sUrl] = {
+            if (sId && sUrl) {
+                if (Object.prototype.hasOwnProperty.call(sourcesMap, sId)) {
+                    duplicateSourceId = sId;
+                }
+                sourcesMap[sId] = {
+                    name: sName,
                     base_url: sUrl,
                     username: sUser,
                     password: sPwd
@@ -793,6 +1063,11 @@ document.addEventListener('DOMContentLoaded', () => {
             }
         });
 
+        if (duplicateSourceId) {
+            alert(`Duplicate Source Credential ID detected: '${duplicateSourceId}'. Please use a unique Credential ID for each row (you may reuse the same Base URL).`);
+            return;
+        }
+
         // 3. Gather Reports map
         const reportsMap = {};
         const rRows = tableReportsBody.querySelectorAll('tr');
@@ -801,12 +1076,14 @@ document.addEventListener('DOMContentLoaded', () => {
         rRows.forEach(row => {
             const rId = row.querySelector('.val-report-id').value.trim();
             const rName = row.querySelector('.val-report-name').value.trim();
+            const rSourceId = row.querySelector('.val-report-source') ? row.querySelector('.val-report-source').value.trim() : "";
             const rUrl = row.querySelector('.val-report-url').value.trim();
             const rDataSet = row.querySelector('.val-report-dataset').value.trim();
 
             if (rId) {
                 reportsMap[rId] = {
                     name: rName,
+                    source_id: rSourceId,
                     pivot_table_url: rUrl,
                     data_set: rDataSet
                 };

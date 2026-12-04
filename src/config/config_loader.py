@@ -148,23 +148,51 @@ class ConfigLoader:
                     target_key = None
                     if "data_element" in norm_name:
                         target_key = "data_elements"
-                    elif "organisation_unit" in norm_name or "org_unit" in norm_name:
+                    elif (
+                        "organisation_unit" in norm_name
+                        or "organization_unit" in norm_name
+                        or "org_unit" in norm_name
+                    ):
                         target_key = "organisation_units"
                     elif "category_option_combo" in norm_name or "coc" in norm_name:
                         target_key = "category_option_combos"
                     
                     if target_key:
-                        df = xl.parse(sheet_name)
+                        df = xl.parse(sheet_name, dtype=str)
                         if not df.empty and len(df.columns) >= 2:
-                            df = df.dropna(subset=[df.columns[0], df.columns[1]])
+                            cols_clean = [str(c).lower().strip() for c in df.columns]
+                            src_col = None
+                            dst_col = None
+                            for i, col in enumerate(cols_clean):
+                                if src_col is None and ("source" in col or "src" in col):
+                                    src_col = df.columns[i]
+                                elif dst_col is None and ("dest" in col or "target" in col or "dst" in col):
+                                    dst_col = df.columns[i]
+                            if src_col is None:
+                                src_col = df.columns[0]
+                            if dst_col is None:
+                                dst_col = df.columns[1]
+
+                            df = df.dropna(subset=[src_col, dst_col])
                             for _, row in df.iterrows():
-                                src = str(row.iloc[0]).strip()
-                                dst = str(row.iloc[1]).strip()
-                                if src and dst:
+                                src = str(row[src_col]).strip()
+                                dst = str(row[dst_col]).strip()
+                                if (
+                                    src and dst
+                                    and src.lower() not in ("nan", "none", "null")
+                                    and dst.lower() not in ("nan", "none", "null")
+                                ):
                                     mappings[target_key][src] = dst
-            logger.info("Loaded Excel mappings from %s", path)
+            logger.info(
+                "Loaded Excel mappings from %s (DEs=%d, OUs=%d, COCs=%d)",
+                path,
+                len(mappings["data_elements"]),
+                len(mappings["organisation_units"]),
+                len(mappings["category_option_combos"]),
+            )
         except Exception as e:
             logger.error("Failed to load Excel mappings from %s: %s", path, e)
+            raise
         return mappings
 
     def _load_csv_mappings(self, path: str) -> Dict[str, Dict[str, str]]:

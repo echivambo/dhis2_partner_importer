@@ -84,6 +84,20 @@ def init_db():
         )
     """)
     
+    # 4. Create User Credentials Table
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS user_credentials (
+            username TEXT PRIMARY KEY,
+            destination_url TEXT,
+            destination_username TEXT,
+            destination_password TEXT,
+            destination_pat TEXT,
+            verify_ssl INTEGER DEFAULT 1,
+            sources_json TEXT,
+            FOREIGN KEY (username) REFERENCES users(username) ON DELETE CASCADE
+        )
+    """)
+    
     conn.commit()
     
     # Seed default user if no user exists
@@ -256,3 +270,59 @@ def get_audit_logs(start_date: Optional[str] = None, end_date: Optional[str] = N
     rows = cursor.fetchall()
     conn.close()
     return [dict(r) for r in rows]
+
+# --- USER CREDENTIALS ACTIONS ---
+
+def save_user_credentials(
+    username: str,
+    destination_url: str,
+    destination_username: str,
+    destination_password: str,
+    destination_pat: str,
+    verify_ssl: bool,
+    sources_json: str
+):
+    """Saves or updates target and source credentials for a specific user."""
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("SELECT 1 FROM user_credentials WHERE username = ?", (username.strip(),))
+    exists = cursor.fetchone() is not None
+    if exists:
+        cursor.execute(
+            """
+            UPDATE user_credentials SET
+                destination_url = ?,
+                destination_username = ?,
+                destination_password = ?,
+                destination_pat = ?,
+                verify_ssl = ?,
+                sources_json = ?
+            WHERE username = ?
+            """,
+            (destination_url, destination_username, destination_password, destination_pat or "", 1 if verify_ssl else 0, sources_json, username.strip())
+        )
+    else:
+        cursor.execute(
+            """
+            INSERT INTO user_credentials 
+            (username, destination_url, destination_username, destination_password, destination_pat, verify_ssl, sources_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (username.strip(), destination_url, destination_username, destination_password, destination_pat or "", 1 if verify_ssl else 0, sources_json)
+        )
+    conn.commit()
+    conn.close()
+
+def get_user_credentials(username: str) -> Optional[Dict[str, Any]]:
+    """Retrieves target and source credentials for a specific user."""
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute(
+        "SELECT destination_url, destination_username, destination_password, destination_pat, verify_ssl, sources_json FROM user_credentials WHERE username = ?",
+        (username.strip(),)
+    )
+    row = cursor.fetchone()
+    conn.close()
+    if row:
+        return dict(row)
+    return None

@@ -191,5 +191,104 @@ class TestDHIS2Pipeline(unittest.TestCase):
             self.assertIn("src_ou_csv", csv_mappings["organisation_units"])
             self.assertEqual(csv_mappings["organisation_units"]["src_ou_csv"], "dst_ou_csv")
 
+    # 7. Partial mapping counts & partial transfer (Dry Run + Live Import)
+    @patch('requests.Session.request')
+    def test_partial_org_unit_mapping_counts_and_transfer(self, mock_request):
+        # 2 org units total: OU_SRC_1 is mapped, OU_SRC_UNMAPPED is not mapped
+        raw_data = pd.DataFrame({
+            "data_element": ["DE_SRC_1", "DE_SRC_2", "DE_SRC_1"],
+            "org_unit": ["OU_SRC_1", "OU_SRC_1", "OU_SRC_UNMAPPED"],
+            "period": ["202601", "202601", "202601"],
+            "value": [10, 20, 30]
+        })
+        transformed = transform_partner_data(raw_data, self.partner_config)
+        report = validate_transformed_data(transformed, self.partner_config)
+        summary = report.summary()
+
+        # Verify partial mapping counts
+        self.assertFalse(report.is_valid)
+        self.assertTrue(report.can_partial_import)
+        self.assertEqual(summary["total_ou_count"], 2)
+        self.assertEqual(summary["mapped_ou_count"], 1)
+        self.assertEqual(summary["missing_ou_count"], 1)
+        self.assertEqual(summary["total_records"], 3)
+        self.assertEqual(summary["mapped_records_count"], 2)
+        self.assertEqual(summary["unmapped_records_count"], 1)
+
+        client = DHIS2Client(base_url="https://dest.dhis2.org", username="admin", password="secret")
+
+        # Without ignore_missing_mappings, import is blocked
+        blocked = import_to_dhis2(client, transformed, self.partner_config, dry_run=True, ignore_missing_mappings=False)
+        self.assertEqual(blocked["status"], "BLOCKED")
+
+        # With ignore_missing_mappings=True, Dry Run succeeds with only the 2 mapped records
+        dry = import_to_dhis2(client, transformed, self.partner_config, dry_run=True, ignore_missing_mappings=True)
+        self.assertEqual(dry["status"], "DRY_RUN_SUCCESS")
+        self.assertEqual(dry["records_extracted"], 3)
+        self.assertEqual(dry["records_transformed"], 2)
+        self.assertEqual(dry["skipped_records"], 1)
+        self.assertEqual(dry["payload_preview"]["dataValuesCount"], 2)
+
+        # Live import sends only the 2 mapped records
+        mock_response = MagicMock()
+        mock_response.status_code = 200
+        mock_response.json.return_value = {
+            "status": "SUCCESS",
+            "importCount": {"imported": 2, "updated": 0, "ignored": 0},
+            "conflicts": []
+        }
+        mock_request.return_value = mock_response
+
+        live = import_to_dhis2(client, transformed, self.partner_config, dry_run=False, ignore_missing_mappings=True)
+        self.assertEqual(live["status"], "SUCCESS")
+        self.assertEqual(live["total_records"], 2)
+        self.assertEqual(live["skipped_records"], 1)
+        sent_payload = mock_request.call_args.kwargs["json"]
+        self.assertEqual(len(sent_payload["dataValues"]), 2)
+        self.assertTrue(all(v["orgUnit"] == "OU_DST_1" for v in sent_payload["dataValues"]))
+
+    # 8. Multiple credentials for the same server URL in ConfigLoader
+    def test_multiple_credentials_same_server(self):
+        import tempfile
+        import os
+        from src.config.config_loader import ConfigLoader
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            loader = ConfigLoader(config_dir=tmpdir) if False else None
+            # Create a local_config.yaml with two credentials sharing the same base_url
+            cfg_path = os.path.join(tmpdir, "local_config.yaml")
+            import yaml
+            cfg_data = {
+                "partners": {"P1": {"name": "P1", "attribute_option_combo": "AOC1"}},
+                "sources": {
+                    "psi_account_a": {
+                        "name": "Account A",
+                        "base_url": "https://data.psi-mis.org",
+                        "username": "user_a",
+                        "password": "pw_a"
+                    },
+                    "psi_account_b": {
+                        "name": "Account B",
+                        "base_url": "https://data.psi-mis.org",
+                        "username": "user_b",
+                        "password": "pw_b"
+                    }
+                },
+                "reports": {
+                    "rep_a": {"name": "Rep A", "source_id": "psi_account_a", "pivot_table_url": "https://data.psi-mis.org/api/analytics.csv?pe={period}", "data_set": "DS1"},
+                    "rep_b": {"name": "Rep B", "source_id": "psi_account_b", "pivot_table_url": "https://data.psi-mis.org/api/analytics.csv?pe={period}", "data_set": "DS2"}
+                }
+            }
+            with open(cfg_path, "w", encoding="utf-8") as f:
+                yaml.dump(cfg_data, f)
+
+            loader = ConfigLoader(config_dir=tmpdir)
+            sources = loader.get_sources()
+            self.assertEqual(len(sources), 2)
+            self.assertEqual(sources["psi_account_a"]["username"], "user_a")
+            self.assertEqual(sources["psi_account_b"]["username"], "user_b")
+            self.assertEqual(sources["psi_account_a"]["base_url"], sources["psi_account_b"]["base_url"])
+            self.assertEqual(loader.get_reports()["rep_b"]["source_id"], "psi_account_b")
+
 if __name__ == '__main__':
     unittest.main()
