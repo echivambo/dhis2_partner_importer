@@ -132,7 +132,7 @@ To run the application in a production environment or a Linux server, Docker is 
 ### 1. Excel Mapping File
 The Excel sheet `config/mappings/mappings.xlsx` has two sheets:
 - `data_elements`: Maps `Source UID` -> `Destination UID` and `Name`.
-- `organisation_units`: Maps `Source UID` -> `Destination UID`, `Name`, `Province`, and `Country`.
+- `organisation_units`: Maps `Source UID` -> `Destination UID`, `Name`, `District`, `Province`, and `Country`.
 
 If new unmapped source UIDs are found during the validation step, a template will be generated. Download it, fill in the translations, and upload it back.
 

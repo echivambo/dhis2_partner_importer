@@ -836,10 +836,10 @@ async def upload_mapping_file(request: Request, file: UploadFile = File(...), cu
                 f.write(contents)
             parsed = loader._load_csv_mappings(tmp_raw_path)
             de_rows = [{"Source UID": k, "Destination UID": v, "Name": ""} for k, v in parsed["data_elements"].items()]
-            ou_rows = [{"Source UID": k, "Destination UID": v, "Name": "", "Province": "", "Country": ""} for k, v in parsed["organisation_units"].items()]
+            ou_rows = [{"Source UID": k, "Destination UID": v, "Name": "", "District": "", "Province": "", "Country": ""} for k, v in parsed["organisation_units"].items()]
             with pd.ExcelWriter(tmp_xlsx_path, engine="openpyxl") as writer:
                 pd.DataFrame(de_rows, columns=["Source UID", "Destination UID", "Name"]).to_excel(writer, sheet_name="data_elements", index=False)
-                pd.DataFrame(ou_rows, columns=["Source UID", "Destination UID", "Name", "Province", "Country"]).to_excel(writer, sheet_name="organisation_units", index=False)
+                pd.DataFrame(ou_rows, columns=["Source UID", "Destination UID", "Name", "District", "Province", "Country"]).to_excel(writer, sheet_name="organisation_units", index=False)
         elif ext in (".xlsx", ".xls", ""):
             with open(tmp_xlsx_path, "wb") as f:
                 f.write(contents)
@@ -975,7 +975,7 @@ def save_env_variables(vars_dict: dict):
     logger.info("Saved credentials to .env")
 
 def generate_template_with_missing_keys(partner_id: str, state: dict):
-    """Non-destructively appends newly discovered unmapped source UIDs to mappings.xlsx, preserving all existing rows."""
+    """Non-destructively appends newly discovered unmapped source UIDs to mappings.xlsx, preserving all existing columns (e.g. District, Province, Country) and rows."""
     tmp_path = None
     try:
         loader = get_config_loader()
@@ -985,10 +985,40 @@ def generate_template_with_missing_keys(partner_id: str, state: dict):
         
         current_de_map = partner_config["mappings"].get("data_elements", {})
         current_ou_map = partner_config["mappings"].get("organisation_units", {})
-        
-        # Preserve ALL existing rows (including already-present unmapped rows and metadata)
+
+        default_de_cols = ["Source UID", "Destination UID", "Name"]
+        default_ou_cols = ["Source UID", "Destination UID", "Name", "District", "Province", "Country"]
+
+        de_columns = list(default_de_cols)
+        ou_columns = list(default_ou_cols)
+        de_src_col, de_dst_col = "Source UID", "Destination UID"
+        ou_src_col, ou_dst_col = "Source UID", "Destination UID"
+
+        # Preserve ALL existing rows and columns (including District, Province, Country, and any custom columns)
         existing_de_rows = {}
         existing_ou_rows = {}
+        extra_sheets = {}
+
+        def _clean_cell(val) -> str:
+            if pd.isna(val):
+                return ""
+            s = str(val).strip()
+            return "" if s.lower() in ("nan", "none", "null") else s
+
+        def _detect_src_dst_cols(cols):
+            cols_clean = [str(c).lower().strip() for c in cols]
+            s_col = None
+            d_col = None
+            for i, col in enumerate(cols_clean):
+                if s_col is None and ("source" in col or "src" in col):
+                    s_col = cols[i]
+                elif d_col is None and ("dest" in col or "target" in col or "dst" in col):
+                    d_col = cols[i]
+            if s_col is None and len(cols) >= 1:
+                s_col = cols[0]
+            if d_col is None and len(cols) >= 2:
+                d_col = cols[1]
+            return s_col, d_col
         
         if os.path.exists(mapping_path):
             try:
@@ -997,56 +1027,67 @@ def generate_template_with_missing_keys(partner_id: str, state: dict):
                         norm = sheet_name.lower().strip().replace(" ", "_")
                         if "data_element" in norm:
                             df_de = xl.parse(sheet_name, dtype=str)
+                            cols = [str(c).strip() for c in df_de.columns]
+                            if cols:
+                                df_de.columns = cols
+                                de_columns = list(cols)
+                                s_col, d_col = _detect_src_dst_cols(de_columns)
+                                if s_col:
+                                    de_src_col = s_col
+                                if d_col:
+                                    de_dst_col = d_col
                             for _, row in df_de.iterrows():
-                                src = str(row.iloc[0]).strip() if len(row) > 0 and pd.notna(row.iloc[0]) else ""
-                                if not src or src.lower() in ("nan", "none"):
+                                src = _clean_cell(row.get(de_src_col, ""))
+                                if not src:
                                     continue
-                                dst = str(row.iloc[1]).strip() if len(row) > 1 and pd.notna(row.iloc[1]) else ""
-                                name = str(row.iloc[2]).strip() if len(row) > 2 and pd.notna(row.iloc[2]) else ""
-                                existing_de_rows[src] = {
-                                    "Source UID": src,
-                                    "Destination UID": "" if dst.lower() in ("nan", "none") else dst,
-                                    "Name": "" if name.lower() in ("nan", "none") else name
-                                }
+                                existing_de_rows[src] = {col: _clean_cell(row.get(col, "")) for col in de_columns}
                         elif "organisation_unit" in norm or "organization_unit" in norm or "org_unit" in norm:
                             df_ou = xl.parse(sheet_name, dtype=str)
+                            cols = [str(c).strip() for c in df_ou.columns]
+                            if cols:
+                                df_ou.columns = cols
+                                ou_columns = list(cols)
+                                s_col, d_col = _detect_src_dst_cols(ou_columns)
+                                if s_col:
+                                    ou_src_col = s_col
+                                if d_col:
+                                    ou_dst_col = d_col
                             for _, row in df_ou.iterrows():
-                                src = str(row.iloc[0]).strip() if len(row) > 0 and pd.notna(row.iloc[0]) else ""
-                                if not src or src.lower() in ("nan", "none"):
+                                src = _clean_cell(row.get(ou_src_col, ""))
+                                if not src:
                                     continue
-                                dst = str(row.iloc[1]).strip() if len(row) > 1 and pd.notna(row.iloc[1]) else ""
-                                name = str(row.iloc[2]).strip() if len(row) > 2 and pd.notna(row.iloc[2]) else ""
-                                province = str(row.iloc[3]).strip() if len(row) > 3 and pd.notna(row.iloc[3]) else ""
-                                country = str(row.iloc[4]).strip() if len(row) > 4 and pd.notna(row.iloc[4]) else ""
-                                existing_ou_rows[src] = {
-                                    "Source UID": src,
-                                    "Destination UID": "" if dst.lower() in ("nan", "none") else dst,
-                                    "Name": "" if name.lower() in ("nan", "none") else name,
-                                    "Province": "" if province.lower() in ("nan", "none") else province,
-                                    "Country": "" if country.lower() in ("nan", "none") else country
-                                }
+                                existing_ou_rows[src] = {col: _clean_cell(row.get(col, "")) for col in ou_columns}
+                        else:
+                            extra_sheets[sheet_name] = xl.parse(sheet_name, dtype=str)
             except Exception as e:
                 logger.warning("Could not read existing mapping details: %s", e)
+
+        def _blank_row(cols, src_col, dst_col, src_val, dst_val=""):
+            row_dict = {col: "" for col in cols}
+            row_dict[src_col] = src_val
+            if dst_col in row_dict:
+                row_dict[dst_col] = dst_val
+            return row_dict
 
         # Ensure all currently mapped items are represented
         for src, dst in current_de_map.items():
             if src not in existing_de_rows:
-                existing_de_rows[src] = {"Source UID": src, "Destination UID": dst, "Name": ""}
+                existing_de_rows[src] = _blank_row(de_columns, de_src_col, de_dst_col, src, dst)
         for src, dst in current_ou_map.items():
             if src not in existing_ou_rows:
-                existing_ou_rows[src] = {"Source UID": src, "Destination UID": dst, "Name": "", "Province": "", "Country": ""}
+                existing_ou_rows[src] = _blank_row(ou_columns, ou_src_col, ou_dst_col, src, dst)
 
         # Append only truly new unmapped UIDs
         added_de = 0
         for src in sorted(report.missing_data_elements):
             if src not in existing_de_rows:
-                existing_de_rows[src] = {"Source UID": src, "Destination UID": "", "Name": ""}
+                existing_de_rows[src] = _blank_row(de_columns, de_src_col, de_dst_col, src)
                 added_de += 1
 
         added_ou = 0
         for src in sorted(report.missing_organisation_units):
             if src not in existing_ou_rows:
-                existing_ou_rows[src] = {"Source UID": src, "Destination UID": "", "Name": "", "Province": "", "Country": ""}
+                existing_ou_rows[src] = _blank_row(ou_columns, ou_src_col, ou_dst_col, src)
                 added_ou += 1
 
         # Skip rewriting file if nothing new needs to be added
@@ -1054,13 +1095,15 @@ def generate_template_with_missing_keys(partner_id: str, state: dict):
             logger.info("All missing UIDs are already listed in %s; skipping rewrite.", mapping_path)
             return
 
-        de_df = pd.DataFrame(list(existing_de_rows.values()), columns=["Source UID", "Destination UID", "Name"])
-        ou_df = pd.DataFrame(list(existing_ou_rows.values()), columns=["Source UID", "Destination UID", "Name", "Province", "Country"])
+        de_df = pd.DataFrame(list(existing_de_rows.values()), columns=de_columns)
+        ou_df = pd.DataFrame(list(existing_ou_rows.values()), columns=ou_columns)
 
         tmp_path = os.path.join(loader.mappings_dir, f".mappings_template_{uuid.uuid4().hex[:8]}.xlsx")
         with pd.ExcelWriter(tmp_path, engine="openpyxl") as writer:
             de_df.to_excel(writer, sheet_name="data_elements", index=False)
             ou_df.to_excel(writer, sheet_name="organisation_units", index=False)
+            for sheet_name, extra_df in extra_sheets.items():
+                extra_df.to_excel(writer, sheet_name=sheet_name, index=False)
 
         os.replace(tmp_path, mapping_path)
         tmp_path = None

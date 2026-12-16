@@ -290,5 +290,65 @@ class TestDHIS2Pipeline(unittest.TestCase):
             self.assertEqual(sources["psi_account_a"]["base_url"], sources["psi_account_b"]["base_url"])
             self.assertEqual(loader.get_reports()["rep_b"]["source_id"], "psi_account_b")
 
+    # 9. Preserve District (and any extra columns) in organisation_units during load & template auto-update
+    def test_organisation_units_district_column_preserved(self):
+        import tempfile
+        import os
+        import yaml
+        import src.app as app_mod
+        from src.config.config_loader import ConfigLoader
+        from src.validation.validator import ValidationReport
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with open(os.path.join(tmpdir, "local_config.yaml"), "w", encoding="utf-8") as f:
+                yaml.dump({"partners": {"P1": {"name": "P1", "attribute_option_combo": "AOC1"}}, "sources": {}, "reports": {}}, f)
+
+            mappings_dir = os.path.join(tmpdir, "mappings")
+            os.makedirs(mappings_dir, exist_ok=True)
+            mapping_path = os.path.join(mappings_dir, "mappings.xlsx")
+
+            de_df = pd.DataFrame([{"Source UID": "DE_1", "Destination UID": "DDE_1", "Name": "Elem 1"}])
+            ou_df = pd.DataFrame([{
+                "Source UID": "OU_1",
+                "Destination UID": "DOU_1",
+                "Name": "Airwing Health Post",
+                "District": "Lilongwe",
+                "Province": "Central West Zone",
+                "Country": "Malawi"
+            }])
+            with pd.ExcelWriter(mapping_path, engine="openpyxl") as writer:
+                de_df.to_excel(writer, sheet_name="data_elements", index=False)
+                ou_df.to_excel(writer, sheet_name="organisation_units", index=False)
+
+            loader = ConfigLoader(config_dir=tmpdir)
+            loaded = loader._load_excel_mappings(mapping_path)
+            self.assertEqual(loaded["organisation_units"]["OU_1"], "DOU_1")
+
+            report = ValidationReport()
+            report.missing_organisation_units.add("OU_NEW_MISSING")
+            state = {
+                "validation_report": report,
+                "partner_config": loader.get_partner_config("P1")
+            }
+
+            with patch.object(app_mod, "get_config_loader", side_effect=lambda: ConfigLoader(config_dir=tmpdir)):
+                app_mod.generate_template_with_missing_keys("P1", state)
+
+            updated_ou = pd.read_excel(mapping_path, sheet_name="organisation_units", dtype=str).fillna("")
+            self.assertEqual(
+                list(updated_ou.columns),
+                ["Source UID", "Destination UID", "Name", "District", "Province", "Country"]
+            )
+            row_existing = updated_ou[updated_ou["Source UID"] == "OU_1"].iloc[0]
+            self.assertEqual(row_existing["Destination UID"], "DOU_1")
+            self.assertEqual(row_existing["Name"], "Airwing Health Post")
+            self.assertEqual(row_existing["District"], "Lilongwe")
+            self.assertEqual(row_existing["Province"], "Central West Zone")
+            self.assertEqual(row_existing["Country"], "Malawi")
+
+            row_missing = updated_ou[updated_ou["Source UID"] == "OU_NEW_MISSING"].iloc[0]
+            self.assertEqual(row_missing["Destination UID"], "")
+            self.assertEqual(row_missing["District"], "")
+
 if __name__ == '__main__':
     unittest.main()
